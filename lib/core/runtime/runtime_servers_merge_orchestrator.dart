@@ -15,7 +15,7 @@ import 'push_server_sharing_preferences.dart';
 
 class RuntimeServersMergeOrchestrator {
   RuntimeServersMergeOrchestrator({
-    required SecureStorageBox settings,
+    required ApplicationStateBox settings,
     ServerUpdateParser serverUpdateParser = const ServerUpdateParser(),
     ServerUpdateStorageMerger serverStorageMerger =
         const ServerUpdateStorageMerger(),
@@ -23,7 +23,7 @@ class RuntimeServersMergeOrchestrator {
        _serverUpdateParser = serverUpdateParser,
        _serverStorageMerger = serverStorageMerger;
 
-  final SecureStorageBox _settings;
+  final ApplicationStateBox _settings;
   final ServerUpdateParser _serverUpdateParser;
   final ServerUpdateStorageMerger _serverStorageMerger;
 

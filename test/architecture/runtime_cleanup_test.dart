@@ -71,10 +71,10 @@ void main() {
   test('StorageService public API is legacy baseline or low-level storage', () {
     final source = File(
       'lib/core/runtime/storage_service.dart',
-    ).readAsStringSync().split('class SecureStorageBox').first;
+    ).readAsStringSync().split('class ApplicationStateBox').first;
     final publicMethods = RegExp(
       r'^\s{2}(?:@visibleForTesting\s*\n\s*)?(?:static\s+)?'
-      r'(?:Future<[^>]+>|SecureStorageBox|bool)\s+([A-Za-z]\w*)\s*\(',
+      r'(?:Future<[^>]+>|ApplicationStateBox|bool)\s+([A-Za-z]\w*)\s*\(',
       multiLine: true,
     ).allMatches(source).map((match) => match.group(1)!).toSet();
     final unclassified =
@@ -156,18 +156,32 @@ const _approvedRuntimeFiles = [
   'app_file_logger.dart',
   'app_interaction_gate.dart',
   'app_storage_stats.dart',
+  'application_persistence.dart',
   'avatar_service.dart',
   'bootstrap_servers_service.dart',
   'call_log_repository.dart',
+  'canonical_archive_cleanup.dart', // Existing migration owner; domain proof is supplied by feature owners.
+  'canonical_database.dart', // Physical persistence/migration, no feature workflow.
+  'canonical_group_key_store.dart', // SQLCipher repository, no crypto/workflow.
+  'canonical_shared_admission.dart', // Part of canonical migration readiness; no feature workflow.
+  'canonical_shared_relocation.dart', // Part of the existing cross-store migration owner.
+  'canonical_storage_migration.dart', // Cross-store readiness/cleanup; no domain workflows.
   'chat_database.dart',
   'contact_name_resolver.dart',
   'contacts_repository.dart',
   'deep_link_service.dart',
   'diagnostic_log.dart',
+  'diagnostic_privacy.dart', // Pure cross-cutting sink vocabulary; no state/workflow.
   'file_read_isolate.dart',
+  'group_key_promotion.dart', // Compatibility persistence/equivalence cleanup.
+  'infrastructure_routing_service.dart',
   'initial_server_config_bootstrapper.dart',
   'ios_callkit_service.dart',
+  'ios_media_reconciliation.dart',
+  'ios_storage_root_migration.dart',
+  'main_isolate_stall_diagnostics.dart',
   'media_gallery_service.dart',
+  'media_path_codec.dart',
   'moderation_api_client.dart',
   'moderation_delivery_service.dart',
   'moderation_policy_service.dart',
@@ -194,18 +208,26 @@ const _approvedRuntimeFiles = [
   'server_availability.dart',
   'server_availability_poller.dart',
   'server_availability_provider.dart',
+  'server_availability_service.dart',
   'server_config_payload.dart',
+  'server_endpoint_normalizer.dart',
   'server_health_coordinator.dart',
+  'server_health_probe_worker.dart',
   'server_runtime_utils.dart',
   'server_update.dart',
   'server_update_callback_registry.dart',
   'server_update_parser.dart',
   'server_update_storage_merger.dart',
   'source_metadata.dart',
+  'sqlite_reliable_delivery_ledger.dart',
+  'startup_diagnostics.dart',
+  // Immutable progress contract of the existing physical storage/startup owner.
+  'storage_migration_progress.dart',
   'storage_service.dart',
   'storage_service_media.dart',
   'storage_service_migrations.dart',
   'storage_service_paths.dart',
+  'structured_diagnostic.dart', // Cross-cutting typed context/sinks; no feature workflow or storage effects.
   'terms_acceptance_service.dart',
   'turn_servers_service.dart',
 ];
@@ -228,6 +250,8 @@ const _storageServiceFeatureApiBaseline = {
   'getGroupKeys',
   'getGroupMeta',
   'deleteChatMessages',
+  'acquireMedia',
+  'openMedia', // Narrow on-demand media access; no domain workflow.
   'saveMediaBytes',
   'saveMediaFile',
   'deleteMediaFile',
@@ -237,7 +261,17 @@ const _storageServiceFeatureApiBaseline = {
 };
 
 const _approvedLowLevelStorageOperations = {
+  'readMediaBytes', // Bounded authenticated PLM1 bytes; no presentation temp or domain workflow.
+  'initBoundedInbound', // Existing-only SQLCipher projection, no domain workflow/migration.
+  'importPickedMedia', // Typed source -> existing encrypted media owner/recovery journal.
+  'acquireSharedMedia', // Existing presentation lease with bounded external-reader grace.
+  'cleanupPickedMedia', // Validated journal cleanup; Chat owns message commit.
+  'findMediaThumbnail', // Encrypted derived-object lookup owned by media storage.
+  'linkMediaThumbnail', // Persistence relation only; generation stays in Chat.
+  'createWritableMedia', // Storage-owned temporary plaintext lease; not feature workflow.
+  'dispose',
   'init',
+  'initLightweight',
   'initForTesting',
   'resetForTesting',
   'getSettings',

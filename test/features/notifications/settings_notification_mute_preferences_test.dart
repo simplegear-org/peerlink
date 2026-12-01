@@ -132,4 +132,29 @@ void main() {
       expect(syncCalls, 1);
     },
   );
+
+  test('keeps persisted mute after best-effort policy sync failure', () async {
+    final diagnostics = <String>[];
+    final preferences = SettingsNotificationMutePreferences(
+      settings: storage.getSettings(),
+      onChanged: () => Future<void>.error(StateError('offline')),
+      diagnosticLogger: diagnostics.add,
+    );
+
+    await preferences.setMuted(
+      channel: NotificationMuteChannel.groupMessage,
+      id: 'group-a',
+      muted: true,
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    expect(
+      preferences.isMuted(
+        channel: NotificationMuteChannel.groupMessage,
+        id: 'group-a',
+      ),
+      isTrue,
+    );
+    expect(diagnostics, ['mute_policy_sync_failed']);
+  });
 }

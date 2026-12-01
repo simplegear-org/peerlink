@@ -86,6 +86,8 @@ void main() {
     final peer = service.readForPeer(' peer-a ');
 
     expect(peer.peerId, 'peer-a');
+    expect(peer.username, 'Remote Alice');
+    expect(peer.usernameDisplayName, 'Remote Alice');
     expect(peer.displayName, 'Remote Alice');
     expect(peer.about, 'Remote about');
     expect(peer.hasAbout, isTrue);
@@ -117,6 +119,7 @@ void main() {
 
     expect(peer.displayName, 'PeerLink Alice');
     expect(peer.preferredDisplayName, 'Alice from contacts');
+    expect(peer.usernameDisplayName, 'PeerLink Alice');
   });
 
   test('uses a safe peer id fallback for an unknown remote profile', () {
@@ -131,11 +134,32 @@ void main() {
     final peer = service.readForPeer('1234567890');
 
     expect(peer.displayName, '1234...7890');
+    expect(peer.username, isEmpty);
+    expect(peer.usernameDisplayName, '1234...7890');
     expect(peer.about, isEmpty);
     expect(peer.hasAbout, isFalse);
     expect(peer.isContact, isFalse);
     expect(peer.isBlocked, isFalse);
     expect(peer.isLocalPeer, isFalse);
+  });
+
+  test('keeps an empty remote username explicit for a contact', () {
+    final service = PeerProfileReadService(
+      profiles: _Profiles(<String, PeerProfile>{}),
+      contacts: _Contacts(
+        <String>{'peer-a'},
+        <String, String>{'peer-a': 'Alice from contacts'},
+      ),
+      accessPolicy: _AccessPolicy(<String>{}),
+      localProfile: _LocalProfile(displayName: 'Local', about: ''),
+      localPeerId: 'local-peer',
+    );
+
+    final peer = service.readForPeer('peer-a');
+
+    expect(peer.preferredDisplayName, 'Alice from contacts');
+    expect(peer.username, isEmpty);
+    expect(peer.usernameDisplayName, isEmpty);
   });
 
   test('uses the local Profile for the current peer', () {
@@ -150,6 +174,7 @@ void main() {
     final peer = service.readForPeer('local-peer');
 
     expect(peer.displayName, 'My PeerLink name');
+    expect(peer.usernameDisplayName, 'My PeerLink name');
     expect(peer.about, 'Me');
     expect(peer.isLocalPeer, isTrue);
   });

@@ -6,6 +6,8 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+
 import '../../core/node/node_capability_apis.dart';
 import '../../core/node/peer_presence.dart';
 
@@ -15,7 +17,10 @@ class PresenceService {
   final Map<String, DateTime> _peerLastSeen = {};
   final StreamController<String> _updatesController =
       StreamController<String>.broadcast();
+  final Map<String, ValueNotifier<PeerPresenceSnapshot>> _peerSnapshots =
+      <String, ValueNotifier<PeerPresenceSnapshot>>{};
   StreamSubscription<PeerPresenceUpdate>? _presenceSubscription;
+  Timer? _minuteClock;
 
   PresenceService({required this.presence}) {
     _presenceSubscription = presence.peerPresenceStream.listen((update) {
@@ -25,7 +30,16 @@ class PresenceService {
       } else {
         _peerLastSeen[update.peerId] = update.lastSeenAt ?? update.observedAt;
       }
+      _snapshotFor(update.peerId).value = PeerPresenceSnapshot(
+        isOnline: _peerOnline[update.peerId] ?? false,
+        lastSeenAt: _peerLastSeen[update.peerId],
+      );
       _updatesController.add(update.peerId);
+    });
+    _minuteClock = Timer.periodic(const Duration(minutes: 1), (_) {
+      for (final snapshot in _peerSnapshots.values) {
+        snapshot.value = snapshot.value.nextMinute();
+      }
     });
   }
 
@@ -35,8 +49,41 @@ class PresenceService {
 
   DateTime? peerLastSeenAt(String peerId) => _peerLastSeen[peerId];
 
+  ValueListenable<PeerPresenceSnapshot> snapshotForPeer(String peerId) =>
+      _snapshotFor(peerId);
+
+  ValueNotifier<PeerPresenceSnapshot> _snapshotFor(String peerId) {
+    return _peerSnapshots.putIfAbsent(
+      peerId,
+      () => ValueNotifier<PeerPresenceSnapshot>(
+        PeerPresenceSnapshot(
+          isOnline: _peerOnline[peerId] ?? false,
+          lastSeenAt: _peerLastSeen[peerId],
+        ),
+      ),
+    );
+  }
+
   Future<void> dispose() async {
+    _minuteClock?.cancel();
     await _presenceSubscription?.cancel();
     await _updatesController.close();
+    for (final snapshot in _peerSnapshots.values) {
+      snapshot.dispose();
+    }
+    _peerSnapshots.clear();
   }
+}
+
+class PeerPresenceSnapshot {
+  const PeerPresenceSnapshot({
+    required this.isOnline,
+    required this.lastSeenAt,
+  });
+
+  final bool isOnline;
+  final DateTime? lastSeenAt;
+
+  PeerPresenceSnapshot nextMinute() =>
+      PeerPresenceSnapshot(isOnline: isOnline, lastSeenAt: lastSeenAt);
 }

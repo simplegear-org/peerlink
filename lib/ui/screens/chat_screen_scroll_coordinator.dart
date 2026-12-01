@@ -9,6 +9,7 @@ import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'chat_anchored_scroll_controller.dart';
 
 import '../localization/app_strings.dart';
 import 'package:peerlink/features/chat/domain/chat.dart';
@@ -18,11 +19,11 @@ import 'chat_screen_unread_target_resolver.dart';
 import 'chat_screen_viewport_state.dart';
 
 class ChatScreenScrollCoordinator {
-  static const int _olderMessagesPrefetchThreshold = 20;
+  static const double _olderMessagesPrefetchExtent = 240;
   static const double _scrollToBottomButtonThreshold = 260;
-  static const Duration _userScrollAwayHold = Duration(seconds: 2);
 
-  final ScrollController scrollController = ScrollController();
+  final DateTime Function() readClock;
+  final ScrollController scrollController = ChatAnchoredScrollController();
   final GlobalKey unreadDividerKey;
   final Chat Function() chat;
   final ChatController Function() controller;
@@ -37,11 +38,13 @@ class ChatScreenScrollCoordinator {
 
   Timer? _highlightClearTimer;
   Timer? _loadMoreNoticeTimer;
-  DateTime? _userScrolledAwayUntil;
   DateTime? _lastMarkReadScheduledAt;
   bool _markReadInFlight = false;
+  bool _visibleReadCheckScheduled = false;
+  Timer? _pendingReadTimer;
 
   ChatScreenScrollCoordinator({
+    this.readClock = DateTime.now,
     required this.unreadDividerKey,
     required this.chat,
     required this.controller,
@@ -71,7 +74,7 @@ class ChatScreenScrollCoordinator {
       return true;
     }
     final position = scrollController.position;
-    return position.pixels <= threshold;
+    return position.pixels - position.minScrollExtent <= threshold;
   }
 
   void maybeLoadMoreMessages() {
@@ -86,15 +89,18 @@ class ChatScreenScrollCoordinator {
       return;
     }
 
-    final firstVisibleIndex = _firstVisibleMessageIndex();
-    if (firstVisibleIndex == null ||
-        firstVisibleIndex >= _olderMessagesPrefetchThreshold) {
+    final position = scrollController.position;
+    // The reversed list starts at zero for the newest messages. Older history
+    // is therefore reached at maxScrollExtent. Keeping this metric-based avoids
+    // walking every message GlobalKey and RenderBox on each scroll tick.
+    if (position.maxScrollExtent - position.pixels >
+        _olderMessagesPrefetchExtent) {
       return;
     }
 
     developer.log(
       '[chat_ui] loadMore trigger peer=${activeChat.peerId} '
-      'firstVisibleIndex=$firstVisibleIndex '
+      'remainingExtent=${(position.maxScrollExtent - position.pixels).toStringAsFixed(1)} '
       'loaded=${activeChat.messages.length} '
       'hasMore=${activeChat.hasMoreMessages}',
       name: 'chat',
@@ -114,12 +120,61 @@ class ChatScreenScrollCoordinator {
     _updateState(_state.copyWith(showScrollToBottomButton: nextValue));
   }
 
+  /// Layout/scroll events may observe reading, but never move the viewport.
+  void scheduleVisibleReadCheck() {
+    if (_visibleReadCheckScheduled || !isMounted()) return;
+    _visibleReadCheckScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _visibleReadCheckScheduled = false;
+      if (_canReadVisibleChat()) scheduleMarkChatAsRead();
+    });
+  }
+
+  bool _canReadVisibleChat() {
+    if (!isMounted() ||
+        !initialPositionApplied ||
+        isProgrammaticMessageJump ||
+        !scrollController.hasClients ||
+        chat().unreadCount == 0 ||
+        chat().messages.isEmpty) {
+      return false;
+    }
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
+      return false;
+    }
+    if (ModalRoute.of(context())?.isCurrent == false) return false;
+    final row = messageKeyFor(
+      chat().messages.last.id,
+    ).currentContext?.findRenderObject();
+    if (row is! RenderBox || !row.attached || !row.hasSize) return false;
+    final viewportObject = RenderAbstractViewport.maybeOf(row);
+    if (viewportObject == null || viewportObject is! RenderBox) return false;
+    final viewport = viewportObject as RenderBox;
+    if (!viewport.hasSize) return false;
+    final top = row.localToGlobal(Offset.zero, ancestor: viewport).dy;
+    final bottom = top + row.size.height;
+    // Cached rows outside the clip are not read. A tall row is read only once
+    // its trailing edge is visible; ordinary rows must fit inside the clip.
+    return bottom > 0 &&
+        bottom <= viewport.size.height + 1 &&
+        (top >= -1 || row.size.height > viewport.size.height);
+  }
+
   void scheduleMarkChatAsRead() {
-    final now = DateTime.now();
-    final lastScheduled = _lastMarkReadScheduledAt;
-    if (_markReadInFlight ||
-        (lastScheduled != null &&
-            now.difference(lastScheduled).inMilliseconds < 700)) {
+    if (!isMounted() || _pendingReadTimer != null) return;
+    final now = readClock();
+    final elapsed = _lastMarkReadScheduledAt == null
+        ? 700
+        : now.difference(_lastMarkReadScheduledAt!).inMilliseconds;
+    if (_markReadInFlight || elapsed < 700) {
+      _pendingReadTimer = Timer(
+        Duration(milliseconds: _markReadInFlight ? 700 : 700 - elapsed),
+        () {
+          _pendingReadTimer = null;
+          if (_canReadVisibleChat()) scheduleMarkChatAsRead();
+        },
+      );
       return;
     }
     _markReadInFlight = true;
@@ -129,34 +184,6 @@ class ChatScreenScrollCoordinator {
         await safeMarkChatAsRead();
       } finally {
         _markReadInFlight = false;
-      }
-    }());
-  }
-
-  void scheduleFollowBottomAndRead() {
-    if (_isUserScrollAwayActive()) {
-      developer.log(
-        '[chat_ui] followBottom skipped peer=${chat().peerId} reason=user-scroll-away',
-        name: 'chat',
-      );
-      return;
-    }
-    if (followBottomScheduled) {
-      return;
-    }
-    _updateState(_state.copyWith(followBottomScheduled: true));
-    unawaited(() async {
-      try {
-        await jumpToBottomAfterLayout(settle: true);
-        if (!isMounted()) {
-          return;
-        }
-        if (isNearBottom()) {
-          scheduleMarkChatAsRead();
-        }
-        syncScrollToBottomButton();
-      } finally {
-        _updateState(_state.copyWith(followBottomScheduled: false));
       }
     }());
   }
@@ -244,7 +271,9 @@ class ChatScreenScrollCoordinator {
         ? 0.0
         : (messages.length - 1 - targetIndex) / (messages.length - 1);
     final position = scrollController.position;
-    final estimatedTargetOffset = position.maxScrollExtent * ratio;
+    final estimatedTargetOffset =
+        position.minScrollExtent +
+        (position.maxScrollExtent - position.minScrollExtent) * ratio;
     final viewport = position.viewportDimension > 0
         ? position.viewportDimension
         : 600.0;
@@ -269,7 +298,7 @@ class ChatScreenScrollCoordinator {
               attempt: attempt,
             );
       final clamped = candidate.clamp(
-        0.0,
+        scrollController.position.minScrollExtent,
         scrollController.position.maxScrollExtent,
       );
       developer.log(
@@ -296,7 +325,7 @@ class ChatScreenScrollCoordinator {
       if (targetContext != null && targetContext.mounted) {
         return targetContext;
       }
-      if (clamped <= 0 ||
+      if (clamped <= scrollController.position.minScrollExtent ||
           clamped >= scrollController.position.maxScrollExtent) {
         break;
       }
@@ -448,6 +477,10 @@ class ChatScreenScrollCoordinator {
   }
 
   void scheduleInitialViewport() {
+    // The lifecycle schedules this both on route creation and after the
+    // asynchronous history load. Never consume the one-shot initial anchor
+    // against a pre-load/empty Android frame.
+    if (!chat().messagesLoaded) return;
     if (initialPositionApplied || initialPositionScheduled || !isMounted()) {
       developer.log(
         '[chat_ui] initialViewport skip peer=${chat().peerId} '
@@ -474,6 +507,8 @@ class ChatScreenScrollCoordinator {
           return;
         }
 
+        // History may have been unloaded while this frame was waiting.
+        if (!chat().messagesLoaded) return;
         final visibleMessages = chat().messages;
         if (visibleMessages.isEmpty) {
           developer.log(
@@ -481,6 +516,7 @@ class ChatScreenScrollCoordinator {
             name: 'chat',
             level: 900,
           );
+          _updateState(_state.copyWith(initialPositionApplied: true));
           return;
         }
 
@@ -511,22 +547,15 @@ class ChatScreenScrollCoordinator {
           name: 'chat',
           level: 900,
         );
-        _updateState(_state.copyWith(initialPositionApplied: true));
         var canMarkRead = true;
         if (unreadMessageId != null) {
-          await WidgetsBinding.instance.endOfFrame;
-          await Future<void>.delayed(const Duration(milliseconds: 120));
-          if (!isMounted()) {
-            return;
-          }
-          canMarkRead = await jumpToMessage(
-            unreadMessageId,
-            showErrors: false,
-            animateScan: false,
-            animateFinal: false,
-          );
+          // Align to the divider, not the message row. Keep initialization
+          // pending if pagination has not yet materialized that boundary.
+          canMarkRead = await scrollToInitialUnread(unreadMessageId);
+          if (!isMounted()) return;
         }
-        if (canMarkRead) {
+        _updateState(_state.copyWith(initialPositionApplied: true));
+        if (canMarkRead && isNearBottom(threshold: 24)) {
           await safeMarkChatAsRead();
         }
         syncScrollToBottomButton();
@@ -624,7 +653,10 @@ class ChatScreenScrollCoordinator {
       final estimatedOffset = position.maxScrollExtent * ratio;
       final scanOffset = position.maxScrollExtent - step * (attempt - 1);
       final offset = attempt == 0 ? estimatedOffset : scanOffset;
-      final clampedOffset = offset.clamp(0.0, position.maxScrollExtent);
+      final clampedOffset = offset.clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
       developer.log(
         '[chat_ui] initialViewport peer=${chat().peerId} mode=firstUnread '
         'messageId=$unreadMessageId via=probe attempt=${attempt + 1}/$attempts '
@@ -684,43 +716,17 @@ class ChatScreenScrollCoordinator {
     if (notification.metrics.axis != Axis.vertical) {
       return false;
     }
-    if (notification is UserScrollNotification ||
-        notification is ScrollUpdateNotification) {
-      _trackUserScrollIntent(notification);
-    }
     if (lastLoadedOlderCount != null &&
         notification is ScrollUpdateNotification &&
         notification.metrics.axisDirection == AxisDirection.down) {
       _updateState(_state.copyWith(lastLoadedOlderCount: null));
     }
     maybeLoadMoreMessages();
-    if (initialPositionApplied && isNearBottom(threshold: 24)) {
-      scheduleMarkChatAsRead();
+    if (notification is ScrollUpdateNotification ||
+        notification is ScrollEndNotification) {
+      scheduleVisibleReadCheck();
     }
     return false;
-  }
-
-  void _trackUserScrollIntent(ScrollNotification notification) {
-    if (isProgrammaticMessageJump || !initialPositionApplied) {
-      return;
-    }
-    if (notification is UserScrollNotification) {
-      if (notification.direction == ScrollDirection.forward &&
-          !isNearBottom(threshold: 24)) {
-        _userScrolledAwayUntil = DateTime.now().add(_userScrollAwayHold);
-      }
-      if (notification.direction == ScrollDirection.reverse &&
-          isNearBottom(threshold: 24)) {
-        _userScrolledAwayUntil = null;
-      }
-      return;
-    }
-    if (notification is ScrollUpdateNotification &&
-        notification.dragDetails != null &&
-        (notification.scrollDelta ?? 0) < 0 &&
-        !isNearBottom(threshold: 24)) {
-      _userScrolledAwayUntil = DateTime.now().add(_userScrollAwayHold);
-    }
   }
 
   void jumpToBottom() {
@@ -740,7 +746,7 @@ class ChatScreenScrollCoordinator {
         if (!isMounted() || !scrollController.hasClients) {
           return;
         }
-        const target = 0.0;
+        final target = scrollController.position.minScrollExtent;
         final current = scrollController.position.pixels;
         final distance = (current - target).abs();
         developer.log(
@@ -774,62 +780,13 @@ class ChatScreenScrollCoordinator {
     scrollController.dispose();
     _highlightClearTimer?.cancel();
     _loadMoreNoticeTimer?.cancel();
+    _pendingReadTimer?.cancel();
   }
 
   void _handleScroll() {
     maybeLoadMoreMessages();
     syncScrollToBottomButton();
-  }
-
-  int? _firstVisibleMessageIndex() {
-    final messages = chat().messages;
-    if (messages.isEmpty) {
-      return null;
-    }
-    final viewport = _viewportGlobalBounds();
-    if (viewport == null) {
-      return null;
-    }
-    for (var index = 0; index < messages.length; index++) {
-      final bounds = _messageGlobalBounds(messages[index].id);
-      if (bounds == null) {
-        continue;
-      }
-      final top = bounds.top - viewport.top;
-      final bottom = bounds.bottom - viewport.top;
-      if (bottom >= 0 && top <= viewport.height) {
-        return index;
-      }
-    }
-    return null;
-  }
-
-  Rect? _viewportGlobalBounds() {
-    if (scrollController.hasClients) {
-      final notificationContext =
-          scrollController.position.context.notificationContext;
-      final renderObject = notificationContext?.findRenderObject();
-      if (renderObject is RenderBox && renderObject.hasSize) {
-        final topLeft = renderObject.localToGlobal(Offset.zero);
-        return topLeft & renderObject.size;
-      }
-    }
-    final contextObject = context().findRenderObject();
-    if (contextObject is RenderBox && contextObject.hasSize) {
-      final topLeft = contextObject.localToGlobal(Offset.zero);
-      return topLeft & contextObject.size;
-    }
-    return null;
-  }
-
-  Rect? _messageGlobalBounds(String messageId) {
-    final messageContext = messageKeyFor(messageId).currentContext;
-    final renderObject = messageContext?.findRenderObject();
-    if (renderObject is! RenderBox || !renderObject.hasSize) {
-      return null;
-    }
-    final topLeft = renderObject.localToGlobal(Offset.zero);
-    return topLeft & renderObject.size;
+    scheduleVisibleReadCheck();
   }
 
   double _nearEstimatedOffset({
@@ -840,18 +797,6 @@ class ChatScreenScrollCoordinator {
     final direction = attempt.isOdd ? 1.0 : -1.0;
     final distance = ((attempt + 1) ~/ 2) * step;
     return estimatedTargetOffset + direction * distance;
-  }
-
-  bool _isUserScrollAwayActive() {
-    final until = _userScrolledAwayUntil;
-    if (until == null) {
-      return false;
-    }
-    if (DateTime.now().isBefore(until)) {
-      return true;
-    }
-    _userScrolledAwayUntil = null;
-    return false;
   }
 
   void _updateState(ChatScreenViewportState nextState) {
@@ -867,6 +812,7 @@ class ChatScreenScrollCoordinator {
       return false;
     }
     final position = scrollController.position;
-    return position.pixels > _scrollToBottomButtonThreshold;
+    return position.pixels - position.minScrollExtent >
+        _scrollToBottomButtonThreshold;
   }
 }

@@ -6,23 +6,17 @@
 
 package org.simplegear.peerlinkapp
 
-import android.app.NotificationManager
 import android.content.Context
+import org.simplegear.peerlink_message_notifications.PeerlinkMessageNotificationsPlugin
 
 /** Tracks only message alerts, so reading a chat never dismisses a call alert. */
 object PeerlinkMessageNotifications {
-    private const val prefsName = "peerlink_message_notifications"
-
     fun remember(context: Context, chatId: String, notificationId: Int) {
         val normalizedChatId = chatId.trim()
         if (normalizedChatId.isEmpty()) {
             return
         }
-        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-        val key = idsKey(normalizedChatId)
-        val ids = prefs.getStringSet(key, emptySet()).orEmpty().toMutableSet()
-        ids.add(notificationId.toString())
-        prefs.edit().putStringSet(key, ids).apply()
+        PeerlinkMessageNotificationsPlugin.remember(context, normalizedChatId, notificationId)
     }
 
     fun cancelForChat(context: Context, chatId: String) {
@@ -30,15 +24,6 @@ object PeerlinkMessageNotifications {
         if (normalizedChatId.isEmpty()) {
             return
         }
-        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-        val key = idsKey(normalizedChatId)
-        val ids = prefs.getStringSet(key, emptySet()).orEmpty()
-        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        for (rawId in ids) {
-            rawId.toIntOrNull()?.let { manager.cancel(it) }
-        }
-        prefs.edit().remove(key).apply()
+        PeerlinkMessageNotificationsPlugin.cancelForChat(context, normalizedChatId)
     }
-
-    private fun idsKey(chatId: String) = "ids:$chatId"
 }

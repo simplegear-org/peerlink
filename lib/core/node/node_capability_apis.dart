@@ -76,6 +76,12 @@ abstract interface class ModerationApi {
 }
 
 abstract interface class MessagingApi {
+  Future<List<Map<String, dynamic>>> issueRelayGroupAdminDelegations({
+    required String groupId,
+    required String ownerPeerId,
+    required List<String> adminPeerIds,
+    required int delegationVersion,
+  });
   Future<ChatSendReceipt> sendPayload(
     String targetId, {
     ChatPayloadTargetKind targetKind = ChatPayloadTargetKind.direct,
@@ -98,6 +104,12 @@ abstract interface class MessagingApi {
     required String groupId,
     required String ownerPeerId,
     required List<String> memberPeerIds,
+    int? delegationVersion,
+    List<String> adminPeerIds = const <String>[],
+    String? memberAction,
+    List<String> changedPeerIds = const <String>[],
+    Map<String, dynamic>? adminDelegation,
+    bool requireConfirmation = false,
   });
 
   Future<String> uploadBlob({
@@ -237,6 +249,7 @@ abstract interface class NetworkApi {
     String? relayScopeKind,
     String? relayBlobId,
     String? relayMessageId,
+    int? keyVersion,
   });
   Future<void> sendDirectPushEvent({
     required String directPeerId,

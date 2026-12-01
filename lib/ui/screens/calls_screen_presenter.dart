@@ -6,6 +6,7 @@
 
 import '../../core/calls/call_log_entry.dart';
 import '../models/contact.dart';
+import 'package:peerlink/features/profile/application/peer_display_name_service.dart';
 
 class CallsScreenPresenter {
   const CallsScreenPresenter();
@@ -17,25 +18,25 @@ class CallsScreenPresenter {
       return storedName.isNotEmpty ? storedName : entry.contactName;
     }
 
+    String? contactName;
     for (final contact in contacts) {
       if (contact.peerId.trim() != peerId) {
         continue;
       }
       final name = contact.name.trim();
       if (name.isNotEmpty) {
-        return name;
+        contactName = name;
       }
       break;
     }
 
-    return shortPeerId(peerId);
+    return PeerDisplayNameService.resolve(
+      peerId: peerId,
+      contactName: contactName,
+    );
   }
 
   String shortPeerId(String peerId) {
-    final normalized = peerId.trim();
-    if (normalized.length <= 8) {
-      return normalized;
-    }
-    return '${normalized.substring(0, 4)}...${normalized.substring(normalized.length - 4)}';
+    return PeerDisplayNameService.shortPeerId(peerId);
   }
 }

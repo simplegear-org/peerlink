@@ -1,8 +1,39 @@
 # SECURITY_MODEL
 
-Last updated: 2026-09-16
+Last reviewed: 2026-11-14
 
-This file captures what PeerLink security can honestly claim today and where hardening still needs to happen.
+This documents implemented protections and their limits, not an independent
+security certification or release approval.
+
+## Local storage and notification boundary
+
+Canonical messages/state use SQLCipher; managed media uses opaque authenticated
+PLM1 objects with an independent platform-only key. Root/key failure has no
+empty, temporary or plaintext fallback. Foreground migration validates staged
+data and references before promotion and source deletion. NSE/background access
+requires existing ready state and never performs destructive migration.
+See [canonical storage](CANONICAL_STORAGE_V2.md).
+
+The production iOS extension admits the existing shared App Group root and
+read-only key access, then runs bounded authenticated Relay/Chat handling.
+Untrusted push IDs can select a bounded search but cannot select a storage root,
+supply identity authority or authenticate preview text. Exact verified preview
+requires durable Chat plus ledger proof, incoming unread state and current
+recipient/sender/scope, membership, contacts-only, block, mute and preview checks.
+A local eligible target may still be shown during Relay unavailability; a
+different latest message cannot substitute for it. Chat/ledger precede ACK.
+
+Badges combine durable Chat unread and unseen missed calls in an admitted
+read-only snapshot. Push-provided counts are not authoritative. Expiry,
+cancellation and supersession refuse staged publication. OS execution and
+cross-process publication races remain platform limits.
+
+Archive and Ad Hoc share the production storage/NSE runtime. Each final App Store
+export requires its own signed entitlement/provisioning audit; an unsigned
+Archive or an earlier build's audit does not establish TestFlight readiness.
+Protected diagnostics expose typed failures with random operation/run
+correlation, without message content or key material. Before storage admission,
+native OS diagnostics are the only available refusal channel.
 
 ## 1. Threat Model
 
@@ -17,7 +48,17 @@ Assume:
 ### 2.1 Identity and Keys
 
 - `IdentityService` manages node identity.
-- Signing and key-agreement material is persisted through storage wrappers.
+- Signing and key-agreement material uses the platform-only `SecretStore`.
+  Secure-store errors propagate; empty values are corruption, with no file
+  fallback or error-triggered Android reset. Group-key versions are protected by
+  canonical SQLCipher under its platform-only root key. Active legacy secret files are promoted only by foreground migration
+  after read-back validation; headless execution requires that migration first.
+- Valid signed peer identity bundles propagate durable trust-write failures;
+  such failures are not classified as an invalid signature, and an existing
+  session is invalidated only after the changed trust record commits.
+  An identical serialized durable pin is reused after a successful protected
+  read, including in a cold NSE runtime with read-only Keychain access. Denied
+  reads propagate; missing or changed pins still require a durable write.
 - `SignatureService` supports sign/verify for protocol payloads.
 - Runtime identity uses stable `peerId` (v2) derived from signing key + installation id.
 - Legacy peer id (hash of signing key only) is retained for compatibility metadata.
@@ -30,16 +71,41 @@ Assume:
 - Reliable messaging path is integrated with session APIs.
 - Runtime `NetworkDependencies` config enables reliable messaging encryption (`enableEncryption: true`).
 - A direct reliable envelope may carry `senderIdentityBundleV3`; the receiver verifies the bundle signature and stores peer keys before decrypt, so a new encrypted session can be established without an online handshake when the bundle was already received through invite/QR or an inbound reliable message.
-- Group control distribution (`groupKey`, `groupInvite`, `groupMembers`) is sent through encrypted control messages (session E2E path), not plain envelopes.
+- Group control distribution (`groupKey`, `groupKeyRequest`, `groupInvite`, `groupMembers`) is sent through encrypted control messages (session E2E path), not plain envelopes.
 
 ### 2.3 Group Key Management
 
-- Group keys are stored in per-group records:
-  - `peerlink.group_key.v2.<groupId>`
-  - `peerlink.group_key_version.v2.<groupId>`
-- Legacy storage (`peerlink.group_keys.v1`, `peerlink.group_key_versions.v1`) is migrated on startup and then removed.
-- Group key GC removes key material for non-active/deleted group chats.
+- Group keys use immutable canonical SQLCipher `(group_id,key_version)` rows and
+  a transactional, foreign-key-backed monotonic current pointer. The v2 logical
+  SecretStateBox names are compatibility projections, not Keychain authority.
+- Foreground promotion verifies every available legacy pair before removing
+  aggregate/v1/recovery aliases. Pending/corrupt promotion denies background.
+- Rotation and GC retain history, including after outgoing authority is forgotten.
+- Existing ciphertext without a version uses at most eight AEAD-authenticated
+  candidates. Missing history defers without ACK; lost secrets are not recreated.
 - Group key rotation is triggered on membership changes (add/remove) and at group bootstrap.
+- The UI and the outgoing membership service check the same current-member
+  capability. Assigning administrators remains an owner action. A new invitee
+  obtains missing administrator roles from the authenticated owner. The
+  delegated invite alone cannot promote its sender on the recipient's device.
+- Only a stored moderator (owner/admin) may rotate a group key. A member with no current
+  key requests the current key through E2E control from the known owner and
+  known member administrators; only those authorities may answer, and the
+  requester's transport identity must match its payload identity. Recovery
+  only resends an existing key and never creates a locally generated
+  replacement key. Its Push wake-up is silent/data-only.
+- A signed requester may identify the sender of unreadable group text. Only
+  the foreground owner can use this hint to redistribute its current key to
+  that sender after checking current membership. Repeated MAC failures leave
+  the message at Relay. Historical keys and membership are never granted by a hint.
+
+Automatic delivery recovery is restricted to the current member owner. A signed
+member report can trigger fresh local key generation above both versions when
+the report is newer or identifies a different key at the same version. Reports
+contain no replacement key. The current runtime allows one recovery rotation
+per group per 30 seconds and limits a reported version jump to 1024. Membership
+is checked before mutation and each encrypted enqueue. Queue acceptance means
+the update is scheduled for delivery.
 
 ### 2.4 Relay Envelope Integrity
 
@@ -53,12 +119,19 @@ Assume:
   matching message envelope, never an encrypted media blob.
 - Relay server validates Ed25519 signatures on blob upload/finalize endpoints.
 - Relay enforces server-side membership on group write endpoints.
-- The client accepts incoming `groupMembers(action=add/remove)` mutations only
-  from the owner already known in local group state or persisted group metadata;
-  payload-declared owner/admin roles do not grant authority. Until signed admin
-  roles exist, participant management is owner-only.
+- The client accepts incoming role changes only from the known owner. A known
+  admin may originate `groupMembers(action=add/remove)` only for regular
+  members; relay additionally verifies its current owner-signed delegation.
+  Owner role changes rotate locally held `delegationVersion` and invalidate all
+  old tokens by publishing a replacement owner-signed token snapshot; relay
+  does not persist the numeric version.
+- `group_remove_member` is accepted only on the signed known-owner/admin path;
+  its resulting membership must retain the known owner.
 - Replay-window style checks are applied in reliable envelope handling.
-- Direct fallback for group media carries only the encrypted blob reference and relay metadata; plaintext media is not sent through push or direct payloads.
+- A membership rejection blocks group content and its visible push. Only an
+  authenticated direct reply from the known owner can resolve a stale sender's
+  explicit self-membership check. The random challenge expires after five minutes,
+  a roster replacement, or a process restart.
 
 ### 2.5 Call/Signaling Security
 
@@ -85,7 +158,7 @@ Assume:
 - Session-based encryption is enabled for reliable peer messaging in runtime config.
 - Group control distribution for key/membership/invite runs over E2E session encryption.
 - Group media payloads are encrypted before blob upload to relay.
-- Group media direct fallback preserves the same E2E group-media payload; only metadata delivery changes after a server-side membership rejection.
+- Group media references use group delivery with relay membership enforcement.
 - Contacts-only and local block are available as user-controlled protection against unsolicited push through server-side access-policy; local block also denies outgoing calls to blocked Peer IDs.
 - New-client push registration binds `peerId` to `signingPub` through a verifiable v2 identity binding (`peerId = SHA-256(signingPub + identityNonce)`) without an extra request; push/moderation endpoints run soft migration by rejecting mismatches for already bound peer IDs while allowing legacy unbound clients.
 - UGC reports are metadata-only: message text/media, chat history, contacts, private keys, and session keys are not sent to moderators. When a message is reported, the client immediately hides it locally for the reporter.
@@ -95,6 +168,12 @@ Assume:
 
 ## 4. What We Cannot Claim Yet
 
+- Complete container-extraction privacy: canonical DB/media encryption, bounded
+  plaintext leases and validated legacy cleanup are implemented, but functional
+  migration acceptance does not establish absence of all native SDK/cache
+  artifacts or immediate lease deletion after OS termination.
+- Protection against a compromised unlocked device/process or access to its
+  platform secure-store secrets.
 - Complete anti-replay coverage across all control/signaling flows.
 - Full ratcheting/session-key rotation strategy across all message classes.
 - Strong formal guarantees around metadata privacy (server still sees routing metadata).

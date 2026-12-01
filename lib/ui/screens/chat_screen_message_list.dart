@@ -5,18 +5,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 
 import '../localization/app_strings.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import '../theme/app_theme.dart';
 import '../widgets/message_bubble.dart';
 import 'chat_screen_unread_divider.dart';
+import 'chat_anchored_message_viewport.dart';
 
 class ChatScreenMessageList extends StatelessWidget {
   final ThemeData theme;
   final AppStrings strings;
   final ScrollController scrollController;
-  final List<Message> visibleMessages;
+  final List<String> messageIds;
+  final ValueListenable<Message?> Function(String messageId) messageForId;
   final bool Function(Message message)? showReplyPreviewFor;
   final bool initialPositionApplied;
   final bool isLoadingMore;
@@ -26,6 +29,8 @@ class ChatScreenMessageList extends StatelessWidget {
   final String? highlightedMessageId;
   final GlobalKey unreadDividerKey;
   final GlobalKey Function(String messageId) messageKeyFor;
+  final VoidCallback onListRebuilt;
+  final VoidCallback onMessageRowPainted;
   final void Function(PointerDownEvent event) onPointerDown;
   final void Function(PointerEvent event) onPointerMove;
   final void Function(PointerUpEvent event) onPointerUp;
@@ -46,7 +51,8 @@ class ChatScreenMessageList extends StatelessWidget {
     required this.theme,
     required this.strings,
     required this.scrollController,
-    required this.visibleMessages,
+    required this.messageIds,
+    required this.messageForId,
     this.showReplyPreviewFor,
     required this.initialPositionApplied,
     required this.isLoadingMore,
@@ -56,6 +62,8 @@ class ChatScreenMessageList extends StatelessWidget {
     required this.highlightedMessageId,
     required this.unreadDividerKey,
     required this.messageKeyFor,
+    required this.onListRebuilt,
+    required this.onMessageRowPainted,
     required this.onPointerDown,
     required this.onPointerMove,
     required this.onPointerUp,
@@ -74,6 +82,7 @@ class ChatScreenMessageList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    onListRebuilt();
     return Listener(
       behavior: HitTestBehavior.translucent,
       onPointerDown: onPointerDown,
@@ -85,29 +94,37 @@ class ChatScreenMessageList extends StatelessWidget {
           NotificationListener<ScrollNotification>(
             onNotification: onScrollNotification,
             child: Opacity(
-              opacity: initialPositionApplied || visibleMessages.isEmpty
-                  ? 1
-                  : 0,
-              child: ListView.builder(
-                controller: scrollController,
-                reverse: true,
-                physics: const AlwaysScrollableScrollPhysics(),
-                padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
-                itemCount: visibleMessages.length,
-                itemBuilder: (context, index) {
-                  final messageIndex = visibleMessages.length - 1 - index;
-                  return _buildMessageItem(visibleMessages[messageIndex]);
-                },
+              opacity: initialPositionApplied || messageIds.isEmpty ? 1 : 0,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: ChatAnchoredMessageViewport(
+                  controller: scrollController,
+                  messageIds: messageIds,
+                  itemBuilder: (context, messageId) {
+                    return KeyedSubtree(
+                      key: ValueKey<String>('message-$messageId'),
+                      child: ValueListenableBuilder<Message?>(
+                        valueListenable: messageForId(messageId),
+                        builder: (context, message, _) {
+                          if (message != null) onMessageRowPainted();
+                          return message == null
+                              ? const SizedBox.shrink()
+                              : _buildMessageItem(message);
+                        },
+                      ),
+                    );
+                  },
+                ),
               ),
             ),
           ),
           if (lastLoadedOlderCount != null)
             _LoadedOlderBanner(theme: theme, count: lastLoadedOlderCount!),
-          if (!initialPositionApplied && visibleMessages.isNotEmpty)
+          if (!initialPositionApplied && messageIds.isNotEmpty)
             _InitialPositioningIndicator(theme: theme),
           if (isLoadingMore && hasMoreMessages)
             _TopLoadingIndicator(theme: theme),
-          if (!hasMoreMessages && visibleMessages.isNotEmpty)
+          if (!hasMoreMessages && messageIds.isNotEmpty)
             _FirstMessagesBanner(
               theme: theme,
               text: strings.firstMessages,

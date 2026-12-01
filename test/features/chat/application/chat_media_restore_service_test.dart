@@ -12,6 +12,7 @@ import 'package:peerlink/features/chat/application/chat_file_queue_service.dart'
 import 'package:peerlink/features/chat/application/chat_incoming_media_restore_coordinator.dart';
 import 'package:peerlink/features/chat/application/chat_controller_parts.dart';
 import 'package:peerlink/features/chat/application/chat_media_restore_service.dart';
+import 'package:peerlink/features/chat/application/incoming_media_prefetch_policy.dart';
 import 'package:peerlink/features/chat/application/chat_message_mutation_service.dart';
 import 'package:peerlink/features/chat/application/chat_outbound_codec.dart';
 import 'package:peerlink/features/chat/application/chat_runtime_api.dart';
@@ -45,6 +46,56 @@ void main() {
       await root.delete(recursive: true);
     }
   });
+
+  for (final group in [false, true]) {
+    test(
+      'stale loading permits manual restore and active restore stays single-flight group=$group',
+      () async {
+        final service = _service(
+          retry: retry,
+          messages: messages,
+          backgroundRestores: backgroundRestores,
+        );
+        final message = _message(
+          peerId: 'peer-stale',
+          messageId: 'm-stale',
+          transferId:
+              '${group ? 'grpblob' : 'dirblob'}:peer-stale|m-stale|blob',
+          fileSizeBytes: 85 * 1024 * 1024,
+          mimeType: 'video/mp4',
+        );
+        message.transferStatus = RelayTransferStatus.incomingDownloading;
+        messages[_key(message.peerId, message.id)] = message;
+        expect(service.isIncomingRelayMediaRestoreInProgress(message), isFalse);
+        final pending = Completer<String?>();
+        var calls = 0;
+        Future<String?> restore() {
+          calls++;
+          return pending.future;
+        }
+
+        final first = service.restoreIncomingRelayMediaOnce(
+          message,
+          isGroup: group,
+          restoreGroup: restore,
+          restoreDirect: restore,
+        );
+        expect(service.isIncomingRelayMediaRestoreInProgress(message), isTrue);
+        final second = service.restoreIncomingRelayMediaOnce(
+          message,
+          isGroup: group,
+          restoreGroup: restore,
+          restoreDirect: restore,
+        );
+        expect(second, same(first));
+        await Future<void>.delayed(Duration.zero);
+        expect(calls, 1);
+        pending.complete('/media/ready');
+        expect(await first, '/media/ready');
+        expect(service.isIncomingRelayMediaRestoreInProgress(message), isFalse);
+      },
+    );
+  }
 
   test(
     'TEST RELAY-MEDIA-001 direct restore persists localFilePath and no retry',
@@ -141,6 +192,51 @@ void main() {
       expect(restored.transferStatus, isNull);
       expect(retry.attemptsForKey(_key(message.peerId, message.id)), 0);
       expect(backgroundRestores, isEmpty);
+    },
+  );
+
+  test(
+    'large incoming media is durably deferred from background restore',
+    () async {
+      final persisted = Completer<void>();
+      final service = _service(
+        retry: retry,
+        messages: messages,
+        backgroundRestores: backgroundRestores,
+        replaceMessage: (peerId, messageId, transform) async {
+          final key = _key(peerId, messageId);
+          final current = messages[key];
+          if (current != null) {
+            messages[key] = transform(current);
+          }
+          if (!persisted.isCompleted) {
+            persisted.complete();
+          }
+        },
+      );
+      final message = _message(
+        peerId: 'peer-large',
+        messageId: 'm-large',
+        transferId: 'dirblob:peer-large|m-large|blob-large',
+        fileSizeBytes: IncomingMediaPrefetchPolicy.maxBackgroundMediaBytes + 1,
+        mimeType: 'image/jpeg',
+      );
+      messages[_key(message.peerId, message.id)] = message;
+
+      service.restoreMediaInBackground(
+        message,
+        isGroup: false,
+        force: false,
+        restoreInBackground: _background(backgroundRestores),
+      );
+      await persisted.future;
+
+      expect(backgroundRestores, isEmpty);
+      expect(retry.isDeferred(_key(message.peerId, message.id)), isTrue);
+      expect(
+        messages[_key(message.peerId, message.id)]!.transferStatus,
+        RelayMediaTransferService.incomingDeferredStatus,
+      );
     },
   );
 
@@ -438,6 +534,7 @@ void main() {
         chats: chats,
       );
       final service = ChatMediaRestoreService(
+        clock: () => DateTime.utc(2026, 1, 1, 12),
         relayMediaTransfer: const RelayMediaTransferService(),
         relayMediaRetry: retry,
         findMessage: mutationService.findMessage,
@@ -537,6 +634,7 @@ void main() {
         notifyMessageUpdated: (_) {},
       );
       final service = ChatMediaRestoreService(
+        clock: () => DateTime.utc(2026, 1, 1, 12),
         relayMediaTransfer: const RelayMediaTransferService(),
         relayMediaRetry: retry,
         findMessage: (peerId, messageId) async => chat.messages
@@ -614,6 +712,7 @@ ChatMediaRestoreService _service({
   void Function(String peerId)? notifyMessageUpdated,
 }) {
   return ChatMediaRestoreService(
+    clock: () => DateTime.utc(2026, 1, 1, 12),
     relayMediaTransfer: const RelayMediaTransferService(),
     relayMediaRetry: retry,
     findMessage: (peerId, messageId) async => messages[_key(peerId, messageId)],
@@ -692,6 +791,8 @@ Message _message({
   required String peerId,
   required String messageId,
   required String transferId,
+  int? fileSizeBytes,
+  String? mimeType,
 }) {
   return Message(
     id: messageId,
@@ -701,6 +802,8 @@ Message _message({
     timestamp: DateTime.utc(2026, 1, 1),
     kind: MessageKind.file,
     fileName: 'file.bin',
+    fileSizeBytes: fileSizeBytes,
+    mimeType: mimeType,
     transferId: transferId,
   );
 }

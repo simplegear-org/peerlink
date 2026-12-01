@@ -19,7 +19,7 @@ class ModerationReportService implements ModerationReportsApi {
     defaultValue: '',
   );
 
-  final SecureStorageBox settingsBox;
+  final ApplicationStateBox settingsBox;
   final ModerationReportOutbox? outbox;
   final String Function() localPeerId;
   final Future<void> Function(Map<String, dynamic> report)? deliverReport;

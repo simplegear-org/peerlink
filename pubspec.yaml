@@ -16,12 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 3.14.3+2026092202
-
-hooks:
-  user_defines:
-    sqlite3:
-      source: system
+version: 4.0.15+2026112802
 
 environment:
   sdk: ^3.11.0
@@ -43,6 +38,7 @@ dependencies:
 
 
   cryptography: ^2.9.0
+  cryptography_flutter: ^2.3.4
   flutter_secure_storage: ^11.2.0
   crypto: ^3.0.3
   uuid: ^4.4.0
@@ -57,8 +53,9 @@ dependencies:
   flutter_webrtc: 1.6.2+hotfix.3
   
   connectivity_plus: ^7.0.0
-  drift: ^2.28.2
-  sqlite3_flutter_libs: ^0.5.42
+  drift: ^2.34.3
+  # One bundled SQLCipher runtime for Drift and direct mutation locks.
+  sqlite3: ^3.5.1
   path_provider: ^2.1.2
   url_launcher: ^6.3.2
   # AGP 9 / built-in Kotlin compatible Android implementation.
@@ -68,12 +65,21 @@ dependencies:
   http: ^1.2.2
   firebase_core: ^4.13.0
   firebase_messaging: ^16.5.0
+  peerlink_message_notifications:
+    path: plugins/peerlink_message_notifications
+  peerlink_storage_protection:
+    path: plugins/peerlink_storage_protection
   flutter_app_badger: ^1.4.0
   background_fetch: ^1.0.0
   video_player: ^2.14.0
   image: ^4.5.4
   record: ^7.1.1
   audioplayers: ^6.8.1
+
+hooks:
+  user_defines:
+    sqlite3:
+      source: sqlcipher
 
 dev_dependencies:
   flutter_test:
@@ -86,12 +92,18 @@ dev_dependencies:
   # activated in the `analysis_options.yaml` file located at the root of your
   # package. See that file for information about deactivating specific lint
   # rules and activating additional ones.
-  drift_dev: ^2.28.1
+  drift_dev: ^2.34.0
   build_runner: ^2.4.6
   flutter_lints: ^6.0.0
   flutter_launcher_icons: ^0.14.4
 
 dependency_overrides:
+  file_picker_darwin:
+    path: third_party/file_picker_darwin
+  firebase_messaging:
+    path: third_party/firebase_messaging
+  cryptography_flutter:
+    path: third_party/cryptography_flutter
   flutter_app_badger:
     path: third_party/flutter_app_badger
 
@@ -101,11 +113,18 @@ dependency_overrides:
 # The following section is specific to Flutter packages.
 flutter:
 
+  # CocoaPods remains the project integration for iOS plugins. This avoids the
+  # automatic SwiftPM migration until all release dependencies are validated.
+  config:
+    enable-swift-package-manager: false
+
   # The following line ensures that the Material Icons font is
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
   assets:
+    - third_party/sqlcipher/LICENSE
+    - third_party/openssl/LICENSE
     - pubspec.yaml
     - assets/app_icon/
 

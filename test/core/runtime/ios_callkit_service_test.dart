@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:peerlink/core/calls/call_models.dart';
 import 'package:peerlink/features/calls/platform/ios_callkit_service.dart';
 import 'package:peerlink/core/runtime/storage_service.dart';
+import 'package:peerlink/features/profile/application/peer_display_name_service.dart';
 
 class _PresentedIncomingCall {
   const _PresentedIncomingCall({
@@ -60,6 +61,15 @@ class _FakeCallkitAdapter {
                 mediaType: mediaType,
               ),
             );
+            if (!_state.isBusy) {
+              _state = CallState(
+                phase: CallPhase.incomingRinging,
+                direction: CallDirection.incoming,
+                callId: callId,
+                peerId: peerId,
+                mediaType: mediaType,
+              );
+            }
           },
       acceptIncomingCall: () async {
         acceptCalls++;
@@ -141,6 +151,201 @@ void main() {
   });
 
   group('IosCallkitService', () {
+    test(
+      'terminal state supersedes an incoming projection awaiting dispatch',
+      () async {
+        final methods = <MethodCall>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(methodChannel, (call) async {
+              methods.add(call);
+              return null;
+            });
+        final adapter = _FakeCallkitAdapter();
+        final service = _testService();
+        await service.initializeWithAdapter(adapter.build());
+        const ringing = CallState(
+          phase: CallPhase.incomingRinging,
+          direction: CallDirection.incoming,
+          peerId: 'peer',
+          callId: 'ended-before-dispatch',
+        );
+        adapter.emitState(ringing);
+        adapter.emitState(ringing.copyWith(phase: CallPhase.ended));
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          methods.where((call) => call.method == 'showIncomingCall'),
+          isEmpty,
+        );
+        expect(
+          methods.where((call) => call.method == 'endSystemCall'),
+          hasLength(1),
+        );
+        await service.dispose();
+        await adapter.close();
+      },
+    );
+
+    test('reads native ownership and reconciles background ringing', () async {
+      final methods = <MethodCall>[];
+      var systemOwns = false;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(methodChannel, (call) async {
+            methods.add(call);
+            if (call.method == 'ownsIncomingPresentation') return systemOwns;
+            return null;
+          });
+      const ringing = CallState(
+        phase: CallPhase.incomingRinging,
+        direction: CallDirection.incoming,
+        peerId: 'private-peer',
+        callId: 'private-call',
+      );
+      final adapter = _FakeCallkitAdapter(initialState: ringing);
+      final service = _testService();
+      addTearDown(() async {
+        await service.dispose();
+        await adapter.close();
+      });
+      await service.initializeWithAdapter(adapter.build());
+      expect(await service.usesSystemIncomingPresentation(ringing), isFalse);
+      expect(methods.last.arguments, {
+        'callId': ringing.callId,
+        'peerId': ringing.peerId,
+      });
+      final changes = service.onIncomingPresentationChanged.first;
+      systemOwns = true;
+      await service.handleNativeEventForTesting({
+        'type': 'incoming_presentation_changed',
+      });
+      await changes;
+      expect(await service.usesSystemIncomingPresentation(ringing), isTrue);
+      await service.syncIncomingPresentationForBackground();
+      expect(
+        methods.where((call) => call.method == 'showIncomingCall'),
+        hasLength(2),
+      );
+      adapter.emitState(ringing.copyWith(phase: CallPhase.connecting));
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        methods.where((call) => call.method == 'syncAcceptedIncomingCall')
+            .last.arguments,
+        {'callId': ringing.callId, 'peerId': ringing.peerId},
+      );
+      expect(
+        await service.usesSystemIncomingPresentation(adapter.state),
+        isFalse,
+      );
+    });
+
+    test(
+      'reports a signaling-only incoming snapshot to native CallKit',
+      () async {
+        final methods = <MethodCall>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(methodChannel, (call) async {
+              methods.add(call);
+              return null;
+            });
+        final adapter = _FakeCallkitAdapter(
+          initialState: const CallState(
+            phase: CallPhase.incomingRinging,
+            direction: CallDirection.incoming,
+            peerId: 'signal-peer',
+            callId: 'signal-call',
+          ),
+        );
+        final service = _testService();
+        await service.initializeWithAdapter(adapter.build());
+        final incoming = methods.where(
+          (call) => call.method == 'showIncomingCall',
+        );
+        expect(incoming.single.arguments, {
+          'callId': 'signal-call',
+          'callerUserId': 'signal-peer',
+          'mediaType': 'audio',
+        });
+        adapter.emitState(adapter.state.copyWith(phase: CallPhase.ended));
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          methods.where((call) => call.method == 'endSystemCall'),
+          hasLength(1),
+        );
+        await service.dispose();
+        await adapter.close();
+      },
+    );
+
+    test(
+      'CallKit uses the shared profile/contact policy and updates a live call',
+      () async {
+        final events = StreamController<String>.broadcast();
+        String? contact;
+        final names = PeerDisplayNameService(
+          contactNameFor: (_) => contact,
+          profileNameFor: (_) => 'PeerLink name',
+        );
+        names.bindUpdates([events.stream]);
+        final calls = <MethodCall>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(methodChannel, (call) async {
+              calls.add(call);
+              return null;
+            });
+        final adapter = _FakeCallkitAdapter(
+          initialState: CallState.idle.copyWith(
+            phase: CallPhase.incomingRinging,
+            direction: CallDirection.incoming,
+            peerId: 'peer-name',
+            callId: 'name-call',
+          ),
+        );
+        final service = IosCallkitService.test(
+          isIosOverride: () => true,
+          storage: StorageService(),
+          displayNames: names,
+        );
+        addTearDown(() async {
+          await service.dispose();
+          await names.dispose();
+          await adapter.close();
+          await events.close();
+        });
+        await service.initializeWithAdapter(adapter.build());
+        await service.handleNativeEventForTesting({
+          'type': 'call_incoming',
+          'callId': 'name-call',
+          'fromPeerId': 'peer-name',
+          'mediaType': 'audio',
+        });
+        expect(
+          calls
+              .where((call) => call.method == 'updateIncomingCallerName')
+              .last
+              .arguments['displayName'],
+          'PeerLink name',
+        );
+        contact = 'Manual contact';
+        events.add('peer-name');
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          calls
+              .where((call) => call.method == 'updateIncomingCallerName')
+              .last
+              .arguments['displayName'],
+          'Manual contact',
+        );
+        contact = null;
+        events.add('peer-name');
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          calls
+              .where((call) => call.method == 'updateIncomingCallerName')
+              .last
+              .arguments['displayName'],
+          'PeerLink name',
+        );
+      },
+    );
     test('call_incoming applies payload and presents incoming call', () async {
       final adapter = _FakeCallkitAdapter();
       final capturedPayloads = <_CapturedPushPayload>[];
@@ -338,11 +543,19 @@ void main() {
       final adapter = _FakeCallkitAdapter();
       final service = _testService();
       final recordedMethodCalls = <MethodCall>[];
+      final started = Completer<void>();
+      final connected = Completer<void>();
       final messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
       messenger.setMockMethodCallHandler(methodChannel, (call) async {
         recordedMethodCalls.add(call);
+        if (call.method == 'startOutgoingCall' && !started.isCompleted) {
+          started.complete();
+        }
+        if (call.method == 'updateOutgoingCall' && !connected.isCompleted) {
+          connected.complete();
+        }
         switch (call.method) {
           case 'refreshVoipRegistration':
             return null;
@@ -373,7 +586,7 @@ void main() {
           mediaType: CallMediaType.video,
         ),
       );
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await started.future.timeout(const Duration(seconds: 5));
       adapter.emitState(
         const CallState(
           phase: CallPhase.active,
@@ -383,7 +596,7 @@ void main() {
           mediaType: CallMediaType.video,
         ),
       );
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await connected.future.timeout(const Duration(seconds: 5));
 
       final startCalls = recordedMethodCalls
           .where((call) => call.method == 'startOutgoingCall')

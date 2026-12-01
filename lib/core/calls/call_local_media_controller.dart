@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'call_media_stream_controller.dart';
@@ -81,15 +82,21 @@ class CallLocalMediaController {
     return _mediaStreamController.setMuted(muted);
   }
 
-  Future<void> setSpeakerOn(bool enabled) async {
+  Future<void> setSpeakerOn(
+    bool enabled, {
+    bool preserveExternalRoute = false,
+  }) async {
     if (_mediaStreamController.localStream == null) {
       _log('audio:speakerphone deferred enabled=$enabled localStream=false');
       return;
     }
-    await applySpeakerOn(enabled);
+    await applySpeakerOn(enabled, preserveExternalRoute: preserveExternalRoute);
   }
 
-  Future<void> applySpeakerOn(bool enabled) async {
+  Future<void> applySpeakerOn(
+    bool enabled, {
+    bool preserveExternalRoute = false,
+  }) async {
     if (kIsWeb ||
         defaultTargetPlatform == TargetPlatform.macOS ||
         defaultTargetPlatform == TargetPlatform.linux ||
@@ -100,7 +107,17 @@ class CallLocalMediaController {
       return;
     }
     try {
-      await Helper.setSpeakerphoneOn(enabled);
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        await const MethodChannel(
+          'peerlink/media_audio/methods',
+        ).invokeMethod<void>('setCallSpeaker', {'enabled': enabled});
+      } else {
+        if (enabled && preserveExternalRoute) {
+          await Helper.setSpeakerphoneOnButPreferBluetooth();
+        } else {
+          await Helper.setSpeakerphoneOn(enabled);
+        }
+      }
     } catch (error) {
       _log('audio:speakerphone failed enabled=$enabled error=$error');
     }

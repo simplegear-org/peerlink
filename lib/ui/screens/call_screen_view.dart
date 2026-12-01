@@ -44,6 +44,13 @@ class CallScreenContent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (state.proximityNear) {
+      return const Material(
+        key: ValueKey('call-near-ear'),
+        color: Colors.black,
+        child: SizedBox.expand(),
+      );
+    }
     return Material(
       color: AppTheme.sand,
       child: Stack(

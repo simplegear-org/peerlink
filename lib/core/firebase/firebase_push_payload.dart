@@ -4,10 +4,11 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+import 'package:peerlink/core/runtime/server_endpoint_normalizer.dart';
 import 'dart:convert';
 
 import '../calls/call_models.dart';
-import '../runtime/relay_servers_service.dart';
+import '../security/group_key_version_hint.dart';
 
 class FirebasePushPayload {
   final Map<String, dynamic> root;
@@ -21,6 +22,7 @@ class FirebasePushPayload {
   final String groupId;
   final String directPeerId;
   final String notificationText;
+  final String purpose;
 
   const FirebasePushPayload({
     required this.root,
@@ -34,6 +36,7 @@ class FirebasePushPayload {
     required this.groupId,
     required this.directPeerId,
     required this.notificationText,
+    required this.purpose,
   });
 
   factory FirebasePushPayload.fromMap(Map<String, dynamic> data) {
@@ -81,6 +84,8 @@ class FirebasePushPayload {
       notificationText:
           _readString(data, nestedData, const <String>['message', 'text']) ??
           '',
+      purpose: (_readString(data, nestedData, const <String>['purpose']) ?? '')
+          .toLowerCase(),
     );
   }
 
@@ -103,6 +108,44 @@ class FirebasePushPayload {
 
   bool get isGroupMembersUpdate =>
       type == 'group_members_update' || type == 'group_members';
+
+  bool get isWakeUpOnly =>
+      _readValue(root, nestedData, const <String>['wakeUpOnly']) == true ||
+      _readValue(root, nestedData, const <String>[
+            'wakeUpOnly',
+          ])?.toString().toLowerCase() ==
+          'true';
+
+  /// Control pushes have an explicit schema marker; presentation must never
+  /// infer this from an empty body.
+  bool get isInternalControl =>
+      isWakeUpOnly ||
+      isGroupMembersUpdate ||
+      type == 'delegation_request' ||
+      type == 'delegation_response' ||
+      type == 'group_key' ||
+      type == 'group_key_update' ||
+      type == 'relay_wakeup' ||
+      type == 'delivery_wakeup';
+
+  /// Untrusted optional hint; never admits a key or authorizes a request.
+  int? get groupKeyVersionHint {
+    if (groupId.isEmpty ||
+        !(type == 'group_update' || (type == 'direct_update' && isWakeUpOnly))) {
+      return null;
+    }
+    return parseGroupKeyVersionHint(
+      _readValue(root, nestedData, const <String>['keyVersion']),
+    );
+  }
+
+  bool get isMessageWakeup =>
+      purpose == 'message_wakeup' ||
+      (purpose.isEmpty && isMessageLike && !isInternalControl);
+
+  bool get isControlWakeup => purpose == 'control_wakeup' || isInternalControl;
+
+  bool get isCallWakeup => purpose == 'call' || isCallPayload;
 
   bool get isModerationPolicy => type == 'moderation_policy';
 
@@ -158,7 +201,7 @@ class FirebasePushPayload {
       return const <String>[];
     }
     return relay
-        .map((item) => RelayServersService.normalizeEndpoint(item.toString()))
+        .map((item) => ServerEndpointNormalizer.normalizeRelay(item.toString()))
         .where((item) => item.isNotEmpty)
         .toSet()
         .toList(growable: false)

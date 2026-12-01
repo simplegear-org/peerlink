@@ -5,19 +5,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:typed_data';
+import 'package:cryptography/cryptography.dart';
+import 'package:peerlink/core/messaging/reliable_delivery_exception.dart';
 import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 import 'package:peerlink/core/runtime/app_file_logger.dart';
+import 'package:peerlink/core/runtime/structured_diagnostic.dart';
 
 import 'package:peerlink/core/messaging/chat_service.dart';
 import 'package:peerlink/core/relay/relay_models.dart';
 import 'package:peerlink/features/chat/domain/chat.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import 'package:peerlink/features/chat/application/chat_controller_models.dart';
+import 'package:peerlink/features/chat/application/group_admin_delegation_validator.dart';
 import 'package:peerlink/features/chat/application/chat_group_control_inbound_handler.dart';
+import 'package:peerlink/features/chat/application/chat_outbound_codec.dart';
 
 class ChatGroupContentInboundHandler {
-  const ChatGroupContentInboundHandler();
-
   String sourcePeerId(ChatMessage msg) =>
       const ChatGroupControlInboundHandler().sourcePeerId(msg);
 
@@ -61,6 +64,10 @@ class ChatGroupContentInboundHandler {
       required String fromPeerId,
       required String message,
       required int badgeCount,
+      String? chatId,
+      String? messageId,
+      String? senderPeerId,
+      String? groupTitle,
     })
     showMessageNotification,
   }) async {
@@ -89,7 +96,12 @@ class ChatGroupContentInboundHandler {
       }
       await restoreDeletedGroup(groupId);
     }
-    final clearText = await decryptGroupText(msg.text);
+    String? clearText;
+    try {
+      clearText = await decryptGroupText(msg.text);
+    } on SecretBoxAuthenticationError {
+      clearText = null;
+    }
     if (clearText == null || clearText.isEmpty) {
       logGroupFlow(
         'group secure message drop: decrypt failed group=$groupId from=$sourcePeerId',
@@ -160,7 +172,7 @@ class ChatGroupContentInboundHandler {
       text: clearText,
       senderPeerId: sourcePeerId,
       incoming: true,
-      timestamp: DateTime.now(),
+      timestamp: msg.sentAt,
       replyToMessageId: msg.replyToMessageId,
       replyToSenderPeerId: msg.replyToSenderPeerId,
       replyToSenderLabel: msg.replyToSenderLabel,
@@ -175,13 +187,25 @@ class ChatGroupContentInboundHandler {
     );
     notifyMessageUpdated(groupId);
     notifyNewMessage(ChatMessage(id: msg.id, peerId: groupId, text: clearText));
-    await showMessageNotification(
-      fromPeerId: groupName,
-      message: clearText,
-      badgeCount: unreadMessagesCount(),
-    ).catchError((error) {
-      developer.log('notification error: $error', name: 'chat');
-    });
+    final notificationText = clearText;
+    await AppFileLogger.context
+        .trace(
+          DiagnosticEventCode.chatNotificationDispatch,
+          DiagnosticComponent.chat,
+          DiagnosticStage.notification,
+          () => showMessageNotification(
+            fromPeerId: groupName,
+            message: notificationText,
+            chatId: groupId,
+            messageId: msg.id,
+            senderPeerId: sourcePeerId,
+            groupTitle: groupName,
+            badgeCount: unreadMessagesCount(),
+          ),
+        )
+        .catchError((Object _) {
+          // The trace records the sanitized failure; durable delivery stays valid.
+        });
   }
 
   Future<void> handleIncomingGroupMessage(
@@ -214,6 +238,10 @@ class ChatGroupContentInboundHandler {
       required String fromPeerId,
       required String message,
       required int badgeCount,
+      String? chatId,
+      String? messageId,
+      String? senderPeerId,
+      String? groupTitle,
     })
     showMessageNotification,
   }) async {
@@ -313,7 +341,7 @@ class ChatGroupContentInboundHandler {
       text: text,
       senderPeerId: sourcePeerId,
       incoming: true,
-      timestamp: DateTime.now(),
+      timestamp: msg.sentAt,
       replyToMessageId: msg.replyToMessageId,
       replyToSenderPeerId: msg.replyToSenderPeerId,
       replyToSenderLabel: msg.replyToSenderLabel,
@@ -328,13 +356,24 @@ class ChatGroupContentInboundHandler {
     );
     notifyMessageUpdated(groupId);
     notifyNewMessage(ChatMessage(id: msg.id, peerId: groupId, text: text));
-    await showMessageNotification(
-      fromPeerId: groupName.isNotEmpty ? groupName : groupId,
-      message: text,
-      badgeCount: unreadMessagesCount(),
-    ).catchError((error) {
-      developer.log('notification error: $error', name: 'chat');
-    });
+    await AppFileLogger.context
+        .trace(
+          DiagnosticEventCode.chatNotificationDispatch,
+          DiagnosticComponent.chat,
+          DiagnosticStage.notification,
+          () => showMessageNotification(
+            fromPeerId: groupName.isNotEmpty ? groupName : groupId,
+            message: text,
+            chatId: groupId,
+            messageId: incoming.id,
+            senderPeerId: sourcePeerId,
+            groupTitle: groupName.isNotEmpty ? groupName : chat.name,
+            badgeCount: unreadMessagesCount(),
+          ),
+        )
+        .catchError((Object _) {
+          // The trace records the sanitized failure; durable delivery stays valid.
+        });
   }
 
   Future<void> handleIncomingGroupMembersUpdate(
@@ -346,7 +385,28 @@ class ChatGroupContentInboundHandler {
     required Future<void> Function(String groupId) restoreDeletedGroup,
     required Map<String, Chat> chats,
     required String? Function(String groupId) knownGroupOwnerPeerId,
+    required List<String> Function(String groupId) knownGroupAdminPeerIds,
     required String localPeerId,
+    required Future<List<Map<String, dynamic>>> Function({
+      required String groupId,
+      required String ownerPeerId,
+      required List<String> adminPeerIds,
+      required int delegationVersion,
+    })
+    issueRelayGroupAdminDelegations,
+    required Future<void> Function(Chat chat) publishAdminDelegations,
+    required String Function({
+      required Chat groupChat,
+      required String action,
+      required List<String> changedPeerIds,
+    })
+    encodeGroupMembersPayload,
+    required Future<void> Function(
+      String peerId, {
+      required String kind,
+      required String text,
+    })
+    sendControlMessage,
     required Future<void> Function(Chat chat) persistChatSummary,
     required Future<void> Function({
       required Chat groupChat,
@@ -367,6 +427,8 @@ class ChatGroupContentInboundHandler {
     })
     handleIncomingGroupLeave,
     required void Function(String peerId) notifyMessageUpdated,
+    Future<void> Function(String, Set<String>, Set<String>, Object?)?
+    admitRoster,
   }) async {
     final resolvedPayload = payload ?? normalizePayload(msg.text);
     final sourcePeerId = this.sourcePeerId(msg);
@@ -384,18 +446,188 @@ class ChatGroupContentInboundHandler {
     if (groupId.isEmpty) {
       return;
     }
+    if (action == 'check_self' || action == 'self_absent') {
+      final chat = chats[groupId];
+      final nonce = resolvedPayload.raw['nonce'];
+      if (msg.kind != 'groupMembers' ||
+          msg.senderPeerId != sourcePeerId ||
+          msg.peerId != sourcePeerId ||
+          chat == null ||
+          !chat.isGroup ||
+          isGroupDeleted(groupId) ||
+          ownerPeerId != chat.ownerPeerId ||
+          sourcePeerId.isEmpty ||
+          nonce is! String ||
+          !RegExp(
+            r'^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$',
+          ).hasMatch(nonce)) {
+        return;
+      }
+      if (action == 'check_self') {
+        if (!chat.isOwner(localPeerId) ||
+            chat.memberPeerIds.contains(sourcePeerId)) {
+          return;
+        }
+        await sendControlMessage(
+          sourcePeerId,
+          kind: 'groupMembers',
+          text: ChatOutboundCodec.encodeMembershipCheck(
+            groupId: groupId,
+            ownerPeerId: localPeerId,
+            nonce: nonce,
+            absent: true,
+          ),
+        );
+        return;
+      }
+      final pending = chat.membershipCheck;
+      if (!chat.isOwner(sourcePeerId) ||
+          pending == null ||
+          pending.nonce != nonce ||
+          !identical(pending.members, chat.memberPeerIds) ||
+          !DateTime.now().isBefore(pending.expires)) {
+        return;
+      }
+      final membersBefore = chat.memberPeerIds;
+      final adminsBefore = chat.adminPeerIds;
+      final delegationsBefore = chat.adminDelegations;
+      chat.memberPeerIds = membersBefore
+          .where((id) => id != localPeerId)
+          .toList();
+      chat.adminPeerIds = adminsBefore
+          .where((id) => id != localPeerId)
+          .toList();
+      chat.adminDelegations = {...delegationsBefore}..remove(localPeerId);
+      try {
+        await AppFileLogger.context.trace(
+          DiagnosticEventCode.chatInboundAdmission,
+          DiagnosticComponent.chat,
+          DiagnosticStage.persist,
+          () => persistChatSummary(chat),
+          checkpoint: DiagnosticCheckpoint.chatControlGroupMembers,
+          reason: (_) => DiagnosticReason.groupSenderNotMember,
+        );
+      } catch (_) {
+        chat.memberPeerIds = membersBefore;
+        chat.adminPeerIds = adminsBefore;
+        chat.adminDelegations = delegationsBefore;
+        rethrow;
+      }
+      chat.membershipCheck = null;
+      notifyMessageUpdated(groupId);
+      return;
+    }
+    Future<void> confirmInviter(Chat chat, String peer, String inviter) =>
+        sendControlMessage(
+          peer,
+          kind: 'groupMembers',
+          text: encodeGroupMembersPayload(
+            groupChat: chat,
+            action: 'confirm_inviter',
+            changedPeerIds: [inviter],
+          ),
+        );
+    final direct =
+        msg.kind == 'groupMembers' &&
+        msg.senderPeerId == sourcePeerId &&
+        msg.peerId == sourcePeerId;
+    if (action == 'request_inviter') {
+      final chat = chats[groupId];
+      if (direct &&
+          chat != null &&
+          !isGroupDeleted(groupId) &&
+          chat.isOwner(localPeerId) &&
+          ownerPeerId == localPeerId &&
+          chat.memberPeerIds.contains(sourcePeerId) &&
+          resolvedPayload.changedPeerIds.length == 1) {
+        final inviter = resolvedPayload.changedPeerIds.single;
+        if (chat.canManageParticipants(inviter)) {
+          await confirmInviter(chat, sourcePeerId, inviter);
+        }
+      }
+      return;
+    }
+    if (action == 'confirm_inviter' &&
+        (!direct || resolvedPayload.raw['delegationVersion'] is! int)) {
+      return;
+    }
+    if (action == 'delegation_request') {
+      final existingChat = chats[groupId];
+      final requesterPeerId = sourcePeerId.trim();
+      if (!direct ||
+          existingChat == null ||
+          !existingChat.isGroup ||
+          !existingChat.isOwner(localPeerId) ||
+          requesterPeerId.isEmpty ||
+          !existingChat.memberPeerIds.contains(requesterPeerId) ||
+          !existingChat.adminPeerIds.contains(requesterPeerId)) {
+        developer.log(
+          'group admin delegation request drop group=$groupId '
+          'requester=$requesterPeerId reason=unauthorized',
+          name: 'chat',
+        );
+        return;
+      }
+      final delegations = await issueRelayGroupAdminDelegations(
+        groupId: groupId,
+        ownerPeerId: localPeerId,
+        adminPeerIds: existingChat.adminPeerIds,
+        delegationVersion: existingChat.delegationVersion,
+      );
+      await AppFileLogger.context.trace(
+        DiagnosticEventCode.groupMembershipChange,
+        DiagnosticComponent.chat,
+        DiagnosticStage.recovery,
+        () => publishAdminDelegations(existingChat),
+        checkpoint: DiagnosticCheckpoint.groupDelegationRequest,
+      );
+      existingChat.adminDelegations = <String, Map<String, dynamic>>{
+        for (final token in delegations)
+          if (token['adminPeerId'] is String)
+            token['adminPeerId'] as String: token,
+      };
+      await persistChatSummary(existingChat);
+      final responsePayload = encodeGroupMembersPayload(
+        groupChat: existingChat,
+        action: 'delegation_response',
+        changedPeerIds: <String>[requesterPeerId],
+      );
+      await sendControlMessage(
+        requesterPeerId,
+        kind: 'groupMembers',
+        text: responsePayload,
+      );
+      developer.log(
+        'group admin delegation request answered group=$groupId '
+        'requester=$requesterPeerId version=${existingChat.delegationVersion}',
+        name: 'chat',
+      );
+      return;
+    }
     if (action == 'leave') {
       await handleIncomingGroupLeave(msg, payload: resolvedPayload);
       return;
     }
 
     final knownOwnerPeerId = knownGroupOwnerPeerId(groupId)?.trim();
-    final isMembershipMutation = action == 'add' || action == 'remove';
-    if (isMembershipMutation &&
-        (knownOwnerPeerId == null ||
-            knownOwnerPeerId.isEmpty ||
-            sourcePeerId.isEmpty ||
-            sourcePeerId != knownOwnerPeerId)) {
+    final isMembershipMutation =
+        action == 'add' ||
+        action == 'remove' ||
+        action == 'group_remove_member';
+    final isRoleMutation =
+        action == 'set_admin' ||
+        action == 'confirm_inviter' ||
+        action == 'remove_admin' ||
+        action == 'delegation_response';
+    final knownAdmins = knownGroupAdminPeerIds(
+      groupId,
+    ).map((id) => id.trim()).toSet();
+    final senderIsOwner =
+        sourcePeerId.isNotEmpty && sourcePeerId == knownOwnerPeerId;
+    final senderIsAdmin = knownAdmins.contains(sourcePeerId);
+    if ((isRoleMutation && !senderIsOwner) ||
+        (isMembershipMutation && !senderIsOwner && !senderIsAdmin) ||
+        (knownOwnerPeerId == null || knownOwnerPeerId.isEmpty)) {
       developer.log(
         'group members drop: sender is not known owner '
         'group=$groupId sender=$sourcePeerId action=$action',
@@ -403,7 +635,7 @@ class ChatGroupContentInboundHandler {
       );
       return;
     }
-    if (isMembershipMutation &&
+    if ((isMembershipMutation || isRoleMutation) &&
         ownerPeerId.isNotEmpty &&
         ownerPeerId != knownOwnerPeerId) {
       developer.log(
@@ -433,18 +665,62 @@ class ChatGroupContentInboundHandler {
       );
       return;
     }
+    final payloadMembers = resolvedPayload.memberPeerIds
+        .map((peerId) => peerId.trim())
+        .where((peerId) => peerId.isNotEmpty)
+        .toSet();
+    if (isMembershipMutation &&
+        (payloadMembers.isEmpty ||
+            !payloadMembers.contains(knownOwnerPeerId))) {
+      developer.log(
+        'group members drop: incomplete mutation group=$groupId '
+        'sender=$sourcePeerId action=$action',
+        name: 'chat',
+      );
+      return;
+    }
 
+    final rawRoleVersion = resolvedPayload.raw['delegationVersion'];
+    final roleVersion = rawRoleVersion is int
+        ? rawRoleVersion
+        : int.tryParse('$rawRoleVersion');
+    if (isRoleMutation &&
+        existingChat != null &&
+        (roleVersion ?? 0) < existingChat.delegationVersion) {
+      return;
+    }
     final members = isMembershipMutation
-        ? <String>{...resolvedPayload.memberPeerIds}
+        ? payloadMembers
         : <String>{...existingChat!.memberPeerIds};
     if (isMembershipMutation && sourcePeerId.isNotEmpty) {
       members.add(sourcePeerId);
     }
-    final changedPeerIds = <String>{...resolvedPayload.changedPeerIds};
-    final selfRemoved =
-        action == 'remove' && changedPeerIds.contains(localPeerId);
-    if (!selfRemoved) {
-      members.add(localPeerId);
+    if (isMembershipMutation && !members.contains(knownOwnerPeerId)) {
+      developer.log(
+        'group members drop: mutation removes owner group=$groupId sender=$sourcePeerId',
+        name: 'chat',
+      );
+      return;
+    }
+    if (isMembershipMutation && !senderIsOwner) {
+      if (existingChat == null) return;
+      final currentMembers = existingChat.memberPeerIds.toSet();
+      final removed = currentMembers.difference(members);
+      if (removed.any(knownAdmins.contains)) {
+        developer.log(
+          'group members drop: admin cannot remove administrator group=$groupId sender=$sourcePeerId',
+          name: 'chat',
+        );
+        return;
+      }
+    }
+    if (isMembershipMutation) {
+      await admitRoster?.call(
+        groupId,
+        existingChat?.memberPeerIds.toSet() ?? const <String>{},
+        members,
+        resolvedPayload.raw['membershipKeyVersion'],
+      );
     }
     final chat =
         existingChat ??
@@ -464,18 +740,119 @@ class ChatGroupContentInboundHandler {
     if (isMembershipMutation) {
       chat.memberPeerIds = members.toList(growable: false);
     }
+    if (isMembershipMutation || isRoleMutation) {
+      final memberSet = chat.memberPeerIds.toSet();
+      final owner = knownOwnerPeerId.trim();
+      final admins =
+          (isRoleMutation ? resolvedPayload.adminPeerIds : chat.adminPeerIds)
+              .map((peerId) => peerId.trim())
+              .where(
+                (peerId) =>
+                    peerId.isNotEmpty &&
+                    peerId != owner &&
+                    memberSet.contains(peerId),
+              )
+              .toSet()
+              .toList(growable: false)
+            ..sort();
+      if (isRoleMutation &&
+          (roleVersion ?? 0) == chat.delegationVersion &&
+          chat.delegationVersion > 0 &&
+          (admins.length != chat.adminPeerIds.length ||
+              !admins.toSet().containsAll(chat.adminPeerIds))) {
+        return;
+      }
+      chat.adminPeerIds = admins;
+      if (isRoleMutation) {
+        final version = roleVersion;
+        final rawDelegations = resolvedPayload.raw['adminDelegations'];
+        if (version != null && version > chat.delegationVersion) {
+          chat.delegationVersion = version;
+          chat.adminDelegations = <String, Map<String, dynamic>>{};
+        }
+        // Push may advance the version before the reliable owner control
+        // carrying this device's delegation arrives. A same-version control
+        // from the known owner may fill the gap. A direct renewal can also
+        // replace an expired token with a longer-lived signed capability.
+        if (version != null &&
+            version == chat.delegationVersion &&
+            chat.isAdmin(localPeerId) &&
+            rawDelegations is Map) {
+          final localToken = rawDelegations[localPeerId];
+          final previous = chat.adminDelegations[localPeerId];
+          final previousExpiry = previous?['expiresAtMs'];
+          final nextExpiry = localToken is Map
+              ? localToken['expiresAtMs']
+              : null;
+          if ((previous == null ||
+                  (action == 'delegation_response' &&
+                      direct &&
+                      nextExpiry is int &&
+                      (previousExpiry is! int ||
+                          nextExpiry > previousExpiry))) &&
+              await _isExpectedLocalAdminDelegation(
+                localToken,
+                groupId: groupId,
+                localPeerId: localPeerId,
+                delegationVersion: version,
+              )) {
+            chat.adminDelegations[localPeerId] = Map<String, dynamic>.from(
+              localToken as Map,
+            );
+          }
+        }
+      }
+    }
     if ((chat.ownerPeerId ?? '').trim().isEmpty &&
-        knownOwnerPeerId != null &&
         knownOwnerPeerId.isNotEmpty) {
       chat.ownerPeerId = knownOwnerPeerId;
     }
     chats[groupId] = chat;
     await persistChatSummary(chat);
 
+    if (action == 'add' &&
+        senderIsAdmin &&
+        chat.isOwner(localPeerId) &&
+        direct) {
+      for (final peer in resolvedPayload.changedPeerIds.toSet()) {
+        if (peer != localPeerId &&
+            peer != sourcePeerId &&
+            members.contains(peer)) {
+          await confirmInviter(chat, peer, sourcePeerId);
+        }
+      }
+    }
+    if (action == 'confirm_inviter' &&
+        chat.memberPeerIds.contains(localPeerId) &&
+        resolvedPayload.changedPeerIds.length == 1) {
+      final inviter = resolvedPayload.changedPeerIds.single;
+      if (inviter != localPeerId && chat.canManageParticipants(inviter)) {
+        final codec = ChatOutboundCodec(localPeerIdProvider: () => localPeerId);
+        await sendControlMessage(
+          inviter,
+          kind: 'groupKeyRequest',
+          text: codec.encodeGroupKeyRequestPayload(
+            groupId: groupId,
+            ownerPeerId: ownerPeerId,
+            failedMessageId: msg.id,
+          ),
+        );
+      }
+    }
+    if (isMembershipMutation && !members.contains(localPeerId)) {
+      AppFileLogger.context.event(
+        DiagnosticEventCode.chatInboundAdmission,
+        DiagnosticComponent.chat,
+        DiagnosticStage.persist,
+        DiagnosticResult.success,
+        checkpoint: DiagnosticCheckpoint.chatControlGroupMembers,
+        reason: DiagnosticReason.groupSenderNotMember,
+      );
+    }
     if (action == 'avatar') {
       final avatarBlobId = (resolvedPayload.avatarBlobId ?? '').trim();
       if (avatarBlobId.isNotEmpty) {
-        final knownOwner = (knownOwnerPeerId ?? chat.ownerPeerId ?? '').trim();
+        final knownOwner = knownOwnerPeerId;
         if (knownOwner.isNotEmpty && sourcePeerId != knownOwner) {
           developer.log(
             'group avatar drop: sender is not owner group=$groupId sender=$sourcePeerId',
@@ -484,21 +861,38 @@ class ChatGroupContentInboundHandler {
           notifyMessageUpdated(groupId);
           return;
         }
-        try {
-          final blob = await downloadBlob(avatarBlobId);
-          if (blob.isNotFound) {
+        final incomingRevision = resolvedPayload.avatarRevision ?? 0;
+        final currentRevision = chat.avatarRevision > 0
+            ? chat.avatarRevision
+            : (chat.avatarPath?.trim().isNotEmpty == true ? 1 : 0);
+        final updatedAtMs =
+            resolvedPayload.avatarUpdatedAtMs ??
+            DateTime.now().millisecondsSinceEpoch;
+        if (incomingRevision > 0) {
+          if (incomingRevision <= currentRevision) {
             notifyMessageUpdated(groupId);
             return;
           }
-          final decrypted = await decryptGroupBytes(
-            groupId: groupId,
-            encryptedBytes: blob.payload,
-          );
-          final avatarBytes = decrypted ?? blob.payload;
-          final avatarMime = resolvedPayload.avatarMimeType?.trim();
-          final updatedAtMs =
-              resolvedPayload.avatarUpdatedAtMs ??
-              DateTime.now().millisecondsSinceEpoch;
+        } else if (updatedAtMs <= chat.avatarUpdatedAtMs) {
+          // Legacy sender without monotonic avatar revision.
+          notifyMessageUpdated(groupId);
+          return;
+        }
+        final blob = await downloadBlob(avatarBlobId);
+        if (blob.isNotFound) {
+          throw StateError('Group avatar blob unavailable');
+        }
+        final decrypted = await decryptGroupBytes(
+          groupId: groupId,
+          encryptedBytes: blob.payload,
+        );
+        final avatarBytes = decrypted ?? blob.payload;
+        final avatarMime = resolvedPayload.avatarMimeType?.trim();
+        final previousRevision = chat.avatarRevision;
+        chat.avatarRevision = incomingRevision > 0
+            ? incomingRevision
+            : (currentRevision == 0 ? 1 : currentRevision);
+        try {
           await saveGroupAvatarBytes(
             groupChat: chat,
             bytes: avatarBytes,
@@ -507,10 +901,29 @@ class ChatGroupContentInboundHandler {
                 : 'image/png',
             updatedAtMs: updatedAtMs,
           );
-        } catch (_) {}
+        } catch (_) {
+          chat.avatarRevision = previousRevision;
+          rethrow;
+        }
       }
     }
     notifyMessageUpdated(groupId);
+  }
+
+  Future<bool> _isExpectedLocalAdminDelegation(
+    Object? rawToken, {
+    required String groupId,
+    required String localPeerId,
+    required int delegationVersion,
+  }) {
+    if (rawToken is! Map) return Future<bool>.value(false);
+    final token = Map<String, dynamic>.from(rawToken);
+    return GroupAdminDelegationValidator.isUsable(
+      token,
+      groupId: groupId,
+      adminPeerId: localPeerId,
+      delegationVersion: delegationVersion,
+    );
   }
 
   Future<void> handleIncomingGroupLeave(
@@ -582,7 +995,7 @@ class ChatGroupContentInboundHandler {
       await broadcastGroupMembersUpdate(
         groupChat: chat,
         recipients: <String>{...previousMembers}.toList(growable: false),
-        action: 'remove',
+        action: 'group_remove_member',
         changedPeerIds: <String>[leavingPeerId],
       );
     }
@@ -636,6 +1049,10 @@ class ChatGroupContentInboundHandler {
       required String fromPeerId,
       required String message,
       required int badgeCount,
+      String? chatId,
+      String? messageId,
+      String? senderPeerId,
+      String? groupTitle,
     })
     showMessageNotification,
   }) async {
@@ -659,7 +1076,9 @@ class ChatGroupContentInboundHandler {
       groupChat.name = groupName;
     }
     final ownerPeerId = blobRef.ownerPeerId;
-    if (ownerPeerId != null && ownerPeerId.isNotEmpty) {
+    if (existingGroupChat == null &&
+        ownerPeerId != null &&
+        ownerPeerId.isNotEmpty) {
       groupChat.ownerPeerId = ownerPeerId;
     }
     groupChat.isGroup = true;
@@ -681,6 +1100,7 @@ class ChatGroupContentInboundHandler {
         );
         throw GroupInboundDeferredException(
           'group blob text restore failed group=$groupId messageId=${blobRef.messageId} blob=${blobRef.blobId}',
+          diagnosticReason: DiagnosticReason.mediaDeferred,
         );
       }
       final incoming = Message(
@@ -689,7 +1109,7 @@ class ChatGroupContentInboundHandler {
         text: text,
         senderPeerId: sourcePeerId(msg),
         incoming: true,
-        timestamp: DateTime.now(),
+        timestamp: msg.sentAt,
         replyToMessageId: msg.replyToMessageId,
         replyToSenderPeerId: msg.replyToSenderPeerId,
         replyToSenderLabel: msg.replyToSenderLabel,
@@ -709,6 +1129,10 @@ class ChatGroupContentInboundHandler {
       await showMessageNotification(
         fromPeerId: notificationSenderLabel,
         message: text,
+        chatId: groupId,
+        messageId: blobRef.messageId,
+        senderPeerId: sourcePeerId(msg),
+        groupTitle: notificationSenderLabel,
         badgeCount: unreadMessagesCount(),
       ).catchError((error) {
         developer.log('notification error: $error', name: 'chat');
@@ -720,24 +1144,28 @@ class ChatGroupContentInboundHandler {
       logGroupFlow(
         'group blob-ref avatar start group=$groupId source=${sourcePeerId(msg)} blob=${blobRef.blobId}',
       );
-      try {
-        final blob = await downloadBlob(blobRef.blobId);
-        if (blob.isNotFound) {
-          return;
-        }
-        final avatarBytes = await decodeGroupBlobBytes(
-          groupId: groupId,
-          encryptedBytes: blob.payload,
-        );
-        final avatarMime = blobRef.mimeType;
-        await saveGroupAvatarBytes(
-          groupChat: groupChat,
-          bytes: avatarBytes,
-          mimeType: avatarMime?.isNotEmpty == true ? avatarMime! : 'image/png',
-          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
-        );
-        notifyMessageUpdated(groupId);
-      } catch (_) {}
+      final blob = await downloadBlob(blobRef.blobId);
+      if (blob.isNotFound) {
+        throw StateError('Group avatar blob unavailable');
+      }
+      final avatarBytes = await decodeGroupBlobBytes(
+        groupId: groupId,
+        encryptedBytes: blob.payload,
+      );
+      final avatarMime = blobRef.mimeType;
+      final legacyUpdatedAtMs =
+          int.tryParse(blobRef.messageId.replaceFirst('avatar:', '')) ??
+          msg.sentAt.millisecondsSinceEpoch;
+      if (legacyUpdatedAtMs <= groupChat.avatarUpdatedAtMs) {
+        return;
+      }
+      await saveGroupAvatarBytes(
+        groupChat: groupChat,
+        bytes: avatarBytes,
+        mimeType: avatarMime?.isNotEmpty == true ? avatarMime! : 'image/png',
+        updatedAtMs: legacyUpdatedAtMs,
+      );
+      notifyMessageUpdated(groupId);
       return;
     }
 
@@ -762,7 +1190,8 @@ class ChatGroupContentInboundHandler {
       text: fileName,
       senderPeerId: sourcePeerId(msg),
       incoming: true,
-      timestamp: DateTime.now(),
+      timestamp: msg.sentAt,
+      mediaReceivedAt: DateTime.now().toUtc(),
       kind: MessageKind.file,
       fileName: fileName,
       mimeType: blobRef.mimeType,
@@ -785,7 +1214,7 @@ class ChatGroupContentInboundHandler {
     AppFileLogger.log(
       '[chat_media] inbound-group-appended peerId=$groupId groupId=$groupId '
       'messageId=${incoming.id} blobId=${blobRef.blobId} '
-      'transferId=${incoming.transferId ?? '-'} fileName=$fileName '
+      'transferId=${incoming.transferId ?? '-'} metadata=redacted '
       'bytes=${blobRef.fileSizeBytes ?? 0} '
       'localFilePath=${incoming.localFilePath ?? '-'} '
       'transferStatus=${incoming.transferStatus ?? '-'}',
@@ -808,6 +1237,10 @@ class ChatGroupContentInboundHandler {
     await showMessageNotification(
       fromPeerId: notificationSenderLabel,
       message: fileName,
+      chatId: groupId,
+      messageId: blobRef.messageId,
+      senderPeerId: sourcePeerId(msg),
+      groupTitle: notificationSenderLabel,
       badgeCount: unreadMessagesCount(),
     ).catchError((error) {
       developer.log('notification error: $error', name: 'chat');
@@ -815,10 +1248,12 @@ class ChatGroupContentInboundHandler {
   }
 }
 
-class GroupInboundDeferredException implements Exception {
-  final String reason;
-
-  const GroupInboundDeferredException(this.reason);
+class GroupInboundDeferredException extends ReliableDeliveryDeferredException {
+  const GroupInboundDeferredException(
+    super.reason, {
+    super.acknowledgeImmediately,
+    super.diagnosticReason = DiagnosticReason.decryptDeferred,
+  });
 
   @override
   String toString() => 'GroupInboundDeferredException($reason)';

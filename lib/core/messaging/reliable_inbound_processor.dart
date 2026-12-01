@@ -5,11 +5,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import '../runtime/app_file_logger.dart';
+import '../runtime/structured_diagnostic.dart';
 import 'dart:convert';
+import 'reliable_envelope_retention.dart';
 import 'dart:typed_data';
 
 import '../overlay/message_cache.dart';
 import 'reliable_messaging_service.dart';
+import 'inbound_execution.dart';
 
 enum ReliableInboundEnvelopeType {
   plainMessage,
@@ -24,6 +28,8 @@ typedef ReliableEnvelopeDelivery =
     Future<bool> Function(ReliableMessageEnvelope envelope);
 typedef ReliablePeerIdentityBundleHandler =
     Future<bool> Function(String peerId, Map<String, dynamic> bundle);
+typedef ReliableDurableReplayLookup = Future<bool> Function(String envelopeId);
+typedef ReliableDurableReplayCommit = Future<void> Function(String envelopeId);
 
 class ReliableInboundProcessor {
   final MessageCache _replayCache;
@@ -33,6 +39,7 @@ class ReliableInboundProcessor {
   final Future<void> Function(String fromPeerId, Uint8List payload)
   _handleHandshakeResponse;
   final Future<bool> Function(String peerId) _ensureSessionForPeer;
+  final Future<bool> Function(String peerId)? _ensureBoundedSessionForPeer;
   final bool Function(String peerId) _hasSession;
   final Future<void> Function(String peerId) _sendHandshakeInit;
   final bool Function(String peerId) _markHandshakeInFlight;
@@ -42,6 +49,9 @@ class ReliableInboundProcessor {
   final ReliablePeerIdentityBundleHandler _handlePeerIdentityBundle;
   final ReliableEnvelopeDelivery _deliverIncomingEnvelope;
   final void Function(String message) _log;
+  final ReliableDurableReplayLookup _isDurablyDelivered;
+  final ReliableDurableReplayCommit _markDurablyDelivered;
+  final Future<bool> Function(String id)? _claimDurablyDelivered;
   final Map<String, List<_PendingSecureInbound>> _pendingSecureInbound = {};
 
   ReliableInboundProcessor({
@@ -52,6 +62,7 @@ class ReliableInboundProcessor {
     required Future<void> Function(String fromPeerId, Uint8List payload)
     handleHandshakeResponse,
     required Future<bool> Function(String peerId) ensureSessionForPeer,
+    Future<bool> Function(String peerId)? ensureBoundedSessionForPeer,
     required bool Function(String peerId) hasSession,
     required Future<void> Function(String peerId) sendHandshakeInit,
     required bool Function(String peerId) markHandshakeInFlight,
@@ -64,11 +75,15 @@ class ReliableInboundProcessor {
     required ReliablePeerIdentityBundleHandler handlePeerIdentityBundle,
     required ReliableEnvelopeDelivery deliverIncomingEnvelope,
     required void Function(String message) log,
+    required ReliableDurableReplayLookup isDurablyDelivered,
+    required ReliableDurableReplayCommit markDurablyDelivered,
+    Future<bool> Function(String id)? claimDurablyDelivered,
   }) : _replayCache = replayCache,
        _maxFutureClockSkew = maxFutureClockSkew,
        _handleHandshakeInit = handleHandshakeInit,
        _handleHandshakeResponse = handleHandshakeResponse,
        _ensureSessionForPeer = ensureSessionForPeer,
+       _ensureBoundedSessionForPeer = ensureBoundedSessionForPeer,
        _hasSession = hasSession,
        _sendHandshakeInit = sendHandshakeInit,
        _markHandshakeInFlight = markHandshakeInFlight,
@@ -76,7 +91,10 @@ class ReliableInboundProcessor {
        _decrypt = decrypt,
        _handlePeerIdentityBundle = handlePeerIdentityBundle,
        _deliverIncomingEnvelope = deliverIncomingEnvelope,
-       _log = log;
+       _log = log,
+       _isDurablyDelivered = isDurablyDelivered,
+       _markDurablyDelivered = markDurablyDelivered,
+       _claimDurablyDelivered = claimDurablyDelivered;
 
   Future<bool> handleReliableEnvelope({
     required String envelopeId,
@@ -84,7 +102,11 @@ class ReliableInboundProcessor {
     String? groupId,
     required int timestampMs,
     required Uint8List bytes,
+    InboundExecution? execution,
+    ReliableEnvelopeDelivery? delivery,
+    void Function()? onNewDurableDelivery,
   }) async {
+    execution?.check();
     final decoded = jsonDecode(utf8.decode(bytes));
 
     if (decoded is! Map<String, dynamic>) {
@@ -118,11 +140,12 @@ class ReliableInboundProcessor {
         'id=$id',
       );
     }
+    execution?.check();
     final payloadBytes = Uint8List.fromList(base64Decode(payloadBase64));
 
     switch (type) {
       case ReliableInboundEnvelopeType.plainMessage:
-        final replayDecision = _validateReplayWindow(id, ts);
+        final replayDecision = await _validateReplayWindow(id, ts);
         if (replayDecision ==
             ReliableInboundReplayDecision.acknowledgeDuplicate) {
           return true;
@@ -131,6 +154,9 @@ class ReliableInboundProcessor {
           return false;
         }
         return _handlePlainMessage(
+          onNewDurableDelivery: onNewDurableDelivery,
+          execution: execution,
+          delivery: delivery,
           id: id,
           fromPeerId: fromPeerId,
           groupId: groupId,
@@ -138,13 +164,17 @@ class ReliableInboundProcessor {
           plainPayload: payloadBytes,
         );
       case ReliableInboundEnvelopeType.handshakeInit:
+        if (execution != null) return false;
+        execution?.check(network: true);
         await _handleHandshakeInit(fromPeerId, payloadBytes);
         return true;
       case ReliableInboundEnvelopeType.handshakeResponse:
+        if (execution != null) return false;
+        execution?.check(network: true);
         await _handleHandshakeResponse(fromPeerId, payloadBytes);
         return true;
       case ReliableInboundEnvelopeType.secureMessage:
-        final replayDecision = _validateReplayWindow(id, ts);
+        final replayDecision = await _validateReplayWindow(id, ts);
         if (replayDecision ==
             ReliableInboundReplayDecision.acknowledgeDuplicate) {
           return true;
@@ -153,6 +183,9 @@ class ReliableInboundProcessor {
           return false;
         }
         return _handleSecureMessage(
+          onNewDurableDelivery: onNewDurableDelivery,
+          execution: execution,
+          delivery: delivery,
           id: id,
           fromPeerId: fromPeerId,
           groupId: groupId,
@@ -202,8 +235,22 @@ class ReliableInboundProcessor {
     String? groupId,
     required int timestampMs,
     required Uint8List encryptedPayload,
+    InboundExecution? execution,
+    ReliableEnvelopeDelivery? delivery,
+    void Function()? onNewDurableDelivery,
   }) async {
-    if (!await _ensureSessionForPeer(fromPeerId)) {
+    execution?.check();
+    final sessionReady = execution == null
+        ? await _ensureSessionForPeer(fromPeerId)
+        : await (_ensureBoundedSessionForPeer?.call(fromPeerId) ??
+              Future.value(false));
+    if (!sessionReady) {
+      // Bounded receive leaves the encrypted copy at Relay; no volatile queue
+      // or handshake work may escape the request lifetime.
+      if (execution != null) {
+        execution.diagnose(InboundDiagnostic.decryptDeferred);
+        return false;
+      }
       final queue = _pendingSecureInbound.putIfAbsent(
         fromPeerId,
         () => <_PendingSecureInbound>[],
@@ -237,7 +284,20 @@ class ReliableInboundProcessor {
       return false;
     }
 
-    final decrypted = await _decrypt(fromPeerId, encryptedPayload);
+    execution?.check();
+    Uint8List decrypted;
+    try {
+      decrypted = await AppFileLogger.context.trace(
+        DiagnosticEventCode.messageDecrypt,
+        DiagnosticComponent.chat,
+        DiagnosticStage.decrypt,
+        () => _decrypt(fromPeerId, encryptedPayload),
+      );
+    } catch (_) {
+      execution?.diagnose(InboundDiagnostic.decryptDeferred);
+      rethrow;
+    }
+    execution?.check();
     final decodedPayload = jsonDecode(utf8.decode(decrypted));
 
     if (decodedPayload is! Map<String, dynamic>) {
@@ -246,6 +306,9 @@ class ReliableInboundProcessor {
       );
     }
 
+    if (groupId != null && requiresSecureKeyControl(decodedPayload)) {
+      return false;
+    }
     final envelope = ReliableMessageEnvelope(
       id: id,
       fromPeerId: fromPeerId,
@@ -254,9 +317,22 @@ class ReliableInboundProcessor {
       payload: decodedPayload,
     );
 
-    final delivered = await _deliverIncomingEnvelope(envelope);
+    execution?.check();
+    final delivered = await AppFileLogger.context.trace(
+      DiagnosticEventCode.chatDurableCommit,
+      DiagnosticComponent.chat,
+      DiagnosticStage.chatCommit,
+      () => (delivery ?? _deliverIncomingEnvelope)(envelope),
+      outcome: (durable) =>
+          durable ? DiagnosticResult.success : DiagnosticResult.deferred,
+      reason: (durable) =>
+          durable ? DiagnosticReason.none : DiagnosticReason.deferred,
+    );
     if (delivered) {
+      execution?.check();
+      final first = await _commitDelivered(id, execution);
       _replayCache.store(id);
+      if (first) onNewDurableDelivery?.call();
     }
     return delivered;
   }
@@ -267,6 +343,9 @@ class ReliableInboundProcessor {
     String? groupId,
     required int timestampMs,
     required Uint8List plainPayload,
+    InboundExecution? execution,
+    ReliableEnvelopeDelivery? delivery,
+    void Function()? onNewDurableDelivery,
   }) async {
     final decodedPayload = jsonDecode(utf8.decode(plainPayload));
 
@@ -275,6 +354,7 @@ class ReliableInboundProcessor {
         'Plain message payload must be a JSON object',
       );
     }
+    if (requiresSecureKeyControl(decodedPayload)) return false;
 
     final envelope = ReliableMessageEnvelope(
       id: id,
@@ -284,17 +364,55 @@ class ReliableInboundProcessor {
       payload: decodedPayload,
     );
 
-    final delivered = await _deliverIncomingEnvelope(envelope);
+    execution?.check();
+    final delivered = await AppFileLogger.context.trace(
+      DiagnosticEventCode.chatDurableCommit,
+      DiagnosticComponent.chat,
+      DiagnosticStage.chatCommit,
+      () => (delivery ?? _deliverIncomingEnvelope)(envelope),
+      outcome: (durable) =>
+          durable ? DiagnosticResult.success : DiagnosticResult.deferred,
+      reason: (durable) =>
+          durable ? DiagnosticReason.none : DiagnosticReason.deferred,
+    );
     if (delivered) {
+      execution?.check();
+      final first = await _commitDelivered(id, execution);
       _replayCache.store(id);
+      if (first) onNewDurableDelivery?.call();
     }
     return delivered;
   }
 
-  ReliableInboundReplayDecision _validateReplayWindow(
+  Future<bool> _commitDelivered(String id, InboundExecution? execution) async {
+    try {
+      if (execution != null && _claimDurablyDelivered != null) {
+        return await AppFileLogger.context.trace(
+          DiagnosticEventCode.ledgerCommit,
+          DiagnosticComponent.storage,
+          DiagnosticStage.ledgerCommit,
+          () => _claimDurablyDelivered(id),
+        );
+      }
+      await AppFileLogger.context.trace(
+        DiagnosticEventCode.ledgerCommit,
+        DiagnosticComponent.storage,
+        DiagnosticStage.ledgerCommit,
+        () => _markDurablyDelivered(id),
+      );
+      return true;
+    } catch (_) {
+      if (execution != null) {
+        throw const InboundStopped(InboundRunStatus.storageUnavailable);
+      }
+      rethrow;
+    }
+  }
+
+  Future<ReliableInboundReplayDecision> _validateReplayWindow(
     String id,
     int timestampMs,
-  ) {
+  ) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final futureDelta = timestampMs - now;
 
@@ -303,7 +421,7 @@ class ReliableInboundProcessor {
       return ReliableInboundReplayDecision.defer;
     }
 
-    if (_replayCache.contains(id)) {
+    if (_replayCache.contains(id) || await _isDurablyDelivered(id)) {
       _log('recv:drop replay detected id=$id');
       return ReliableInboundReplayDecision.acknowledgeDuplicate;
     }

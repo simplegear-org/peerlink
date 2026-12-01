@@ -5,21 +5,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
+
+import 'server_endpoint_normalizer.dart';
 
 import '../node/node_capability_apis.dart';
 import 'server_availability.dart';
 import 'server_availability_poller.dart';
 import 'server_availability_provider.dart';
 import 'server_runtime_utils.dart';
+import 'server_health_probe_worker.dart';
 import 'storage_service.dart';
 
 class RelayServersService implements ServerAvailabilityProvider {
   static const _storageKey = 'relay_servers';
   static const _healthyProbeInterval = Duration(seconds: 8);
   static const _defaultProbeTimeout = Duration(seconds: 4);
-  static const _defaultRelayPort = 444;
 
   final NetworkApi facade;
   final StorageService storage;
@@ -27,6 +27,14 @@ class RelayServersService implements ServerAvailabilityProvider {
   late final ServerAvailabilityPoller _poller;
 
   final List<String> endpoints = <String>[];
+  final _retention = <String, ({DateTime until, bool? supported})>{};
+  bool? supportsLongRetention(String endpoint) {
+    final entry = _retention[normalizeEndpoint(endpoint)];
+    return entry != null && entry.until.isAfter(DateTime.now())
+        ? entry.supported
+        : null;
+  }
+
   bool _disposed = false;
 
   RelayServersService({
@@ -43,7 +51,7 @@ class RelayServersService implements ServerAvailabilityProvider {
     );
   }
 
-  SecureStorageBox get _settings => storage.getSettings();
+  ApplicationStateBox get _settings => storage.getSettings();
 
   @override
   String get providerKey => 'relay';
@@ -51,11 +59,16 @@ class RelayServersService implements ServerAvailabilityProvider {
   @override
   List<String> get serverKeys => List<String>.unmodifiable(endpoints);
 
-  @override
-  Future<void> initialize() async {
+  /// Restores durable configuration without probes or runtime operations.
+  void restoreLocal() {
     endpoints
       ..clear()
       ..addAll(_load());
+  }
+
+  @override
+  Future<void> initialize() async {
+    restoreLocal();
     _poller.syncKeys();
     await _persist();
     await facade.configureRelayServers(endpoints);
@@ -78,6 +91,7 @@ class RelayServersService implements ServerAvailabilityProvider {
   Future<void> remove(String endpoint) async {
     final normalized = normalizeEndpoint(endpoint);
     endpoints.remove(normalized);
+    _retention.remove(normalized);
     _poller.syncKeys();
     await _persist();
     await facade.removeRelayServer(normalized);
@@ -87,6 +101,7 @@ class RelayServersService implements ServerAvailabilityProvider {
     endpoints
       ..clear()
       ..addAll(ServerRuntimeUtils.uniqueNormalized(next, normalizeEndpoint));
+    _retention.removeWhere((endpoint, _) => !endpoints.contains(endpoint));
     _poller.syncKeys();
     await _persist();
     await facade.configureRelayServers(endpoints);
@@ -133,11 +148,18 @@ class RelayServersService implements ServerAvailabilityProvider {
     await _poller.refreshAvailability();
   }
 
-  Future<void> refreshAvailabilityFor(List<String> selectedEndpoints) async {
+  void pauseProbing() => _poller.pause();
+
+  void resumeProbing() => _poller.resume();
+
+  Future<void> refreshAvailabilityFor(
+    List<String> selectedEndpoints, {
+    bool force = false,
+  }) async {
     if (_disposed) {
       return;
     }
-    await _poller.refreshAvailabilityFor(selectedEndpoints);
+    await _poller.refreshAvailabilityFor(selectedEndpoints, force: force);
   }
 
   @override
@@ -158,36 +180,8 @@ class RelayServersService implements ServerAvailabilityProvider {
     );
   }
 
-  static String normalizeEndpoint(String input) {
-    final raw = input.trim();
-    if (raw.isEmpty) {
-      return '';
-    }
-
-    final withAuthority = _relayUriCandidate(raw);
-    final uri = Uri.tryParse(withAuthority);
-    if (uri == null) {
-      return '';
-    }
-
-    final host = uri.host.trim();
-    if (host.isEmpty ||
-        uri.userInfo.isNotEmpty ||
-        (uri.path.isNotEmpty && uri.path != '/') ||
-        uri.query.isNotEmpty ||
-        uri.fragment.isNotEmpty) {
-      return '';
-    }
-
-    if (!ServerRuntimeUtils.isSafeHost(host)) {
-      return '';
-    }
-
-    final buffer = StringBuffer()..write('https://');
-    ServerRuntimeUtils.writeUriHost(buffer, host);
-    buffer.write(':${uri.hasPort ? uri.port : _defaultRelayPort}');
-    return buffer.toString();
-  }
+  static String normalizeEndpoint(String input) =>
+      ServerEndpointNormalizer.normalizeRelay(input);
 
   Future<void> _persist() async {
     await _settings.put(_storageKey, List<String>.from(endpoints));
@@ -207,66 +201,25 @@ class RelayServersService implements ServerAvailabilityProvider {
       );
     }
 
-    final client = HttpClient();
-    // Relay endpoints are user-configured/self-hosted and may commonly use
-    // self-signed certificates during local or IP-based deployments.
-    ServerRuntimeUtils.enableHostMatchingBadCertificateForHttps(client, uri);
-
-    try {
-      final healthStatusCode =
-          await ServerRuntimeUtils.requestStatusWithTimeout(
-            client: client,
-            uri: uri.resolve('/health'),
-            method: 'GET',
-            timeout: _probeTimeout,
-          );
-      if (healthStatusCode == null) {
-        return ServerAvailability.unavailable(
-          error: 'таймаут проверки ${_probeTimeout.inSeconds}с',
-          checkedAt: DateTime.now(),
-        );
-      }
-      if (healthStatusCode != 200) {
-        return ServerAvailability.unavailable(
-          error: 'health status $healthStatusCode',
-          checkedAt: DateTime.now(),
-        );
-      }
-
-      final probeStatusCode = await ServerRuntimeUtils.requestStatusWithTimeout(
-        client: client,
-        uri: uri.resolve('/relay/probe'),
-        method: 'POST',
-        timeout: _probeTimeout,
-        contentType: ContentType.json,
-        bodyBytes: utf8.encode(
-          jsonEncode(<String, String>{
-            'v': '1',
-            'client': 'peerlink-health-check',
-          }),
-        ),
+    final refresh = _retention[trimmed]?.until.isAfter(DateTime.now()) != true;
+    final result = await runServerHealthProbeInWorker(
+      kind: ServerHealthProbeKind.relay,
+      readCapabilities: refresh,
+      endpoint: trimmed,
+      timeout: _probeTimeout,
+    );
+    if (refresh && !_disposed && endpoints.contains(trimmed)) {
+      _retention[trimmed] = (
+        until: DateTime.now().add(const Duration(minutes: 15)),
+        supported: result.longRetention,
       );
-      if (probeStatusCode == null) {
-        return ServerAvailability.unavailable(
-          error: 'таймаут проверки ${_probeTimeout.inSeconds}с',
-          checkedAt: DateTime.now(),
-        );
-      }
-      if (probeStatusCode == 200) {
-        return ServerAvailability.available(checkedAt: DateTime.now());
-      }
-      return ServerAvailability.unavailable(
-        error: 'probe status $probeStatusCode',
-        checkedAt: DateTime.now(),
-      );
-    } catch (error) {
-      return ServerAvailability.unavailable(
-        error: ServerRuntimeUtils.shortError(error),
-        checkedAt: DateTime.now(),
-      );
-    } finally {
-      client.close(force: true);
     }
+    return result.available
+        ? ServerAvailability.available(checkedAt: DateTime.now())
+        : ServerAvailability.unavailable(
+            error: result.error ?? 'relay probe failed',
+            checkedAt: DateTime.now(),
+          );
   }
 
   ServerAvailability _initialAvailabilityForEndpoint(String endpoint) {
@@ -290,18 +243,6 @@ class RelayServersService implements ServerAvailabilityProvider {
       );
     }
     return const ServerAvailability.unknown();
-  }
-
-  static String _relayUriCandidate(String raw) {
-    final lower = raw.toLowerCase();
-    if (lower.startsWith('https://') || lower.startsWith('http://')) {
-      return raw;
-    }
-    if (raw.contains('://')) {
-      final hostPort = raw.substring(raw.indexOf('://') + 3);
-      return '//$hostPort';
-    }
-    return '//$raw';
   }
 
   bool _isSafeRelayHost(String host) {

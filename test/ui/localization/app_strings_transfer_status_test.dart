@@ -7,6 +7,14 @@ void main() {
   test('localizes stable transfer status codes', () {
     const ru = AppStrings(AppLanguage.ru);
     const en = AppStrings(AppLanguage.en);
+    expect(
+      ru.translateTransferStatus(RelayTransferStatus.incomingDeferred),
+      'Нажмите, чтобы скачать',
+    );
+    expect(
+      en.translateTransferStatus(RelayTransferStatus.incomingDeferred),
+      'Tap to download',
+    );
 
     expect(
       ru.translateTransferStatus(RelayTransferStatus.incomingDecrypting),

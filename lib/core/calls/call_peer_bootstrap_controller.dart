@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import '../runtime/structured_diagnostic.dart';
 
 import '../signaling/signaling_service.dart';
 import '../turn/turn_allocator.dart';
@@ -18,6 +19,7 @@ import 'call_runtime_tracking.dart';
 
 class CallPeerBootstrapController {
   const CallPeerBootstrapController({
+    this.getDiagnosticContext,
     required String localPeerId,
     required SignalingService signaling,
     required TurnAllocator? turnAllocator,
@@ -92,6 +94,7 @@ class CallPeerBootstrapController {
       CallPeerLifecycleHelper();
 
   final String _localPeerId;
+  final DiagnosticContext? Function()? getDiagnosticContext;
   final SignalingService _signaling;
   final TurnAllocator? _turnAllocator;
   final CallNetworkPolicyHelper _networkPolicyHelper;
@@ -171,6 +174,7 @@ class CallPeerBootstrapController {
 
     _log('ensurePeer:create peerId=$peerId callId=$callId');
     final peer = _peerBindingHelper.createPeer(
+      diagnosticContext: getDiagnosticContext?.call(),
       localPeerId: _localPeerId,
       signaling: _signaling,
       turnAllocator: _turnAllocator,

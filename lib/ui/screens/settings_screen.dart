@@ -24,6 +24,7 @@ import 'settings_screen_system_actions.dart';
 
 /// Экран системных настроек: peer id и список bootstrap-серверов.
 class SettingsScreen extends StatefulWidget {
+  final bool isVisible;
   final SettingsController controller;
   final AvatarService avatarService;
   final ProfileMetadataApi profileMetadata;
@@ -35,6 +36,7 @@ class SettingsScreen extends StatefulWidget {
 
   const SettingsScreen({
     super.key,
+    this.isVisible = true,
     required this.controller,
     required this.avatarService,
     required this.profileMetadata,
@@ -50,10 +52,9 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  StreamSubscription? _connectionStatusSubscription;
-  StreamSubscription? _errorSubscription;
-  StreamSubscription<String>? _avatarSubscription;
   Timer? _pairingRefreshTimer;
+  Future<void>? _initialization;
+  bool _initialized = false;
   bool _pendingPairingPromptShown = false;
   late final SettingsScreenAvatarActions _avatarActions;
   late final SettingsScreenPairingActions _pairingActions;
@@ -71,7 +72,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _pairingActions = SettingsScreenPairingActions(
       controller: controller,
       isMounted: () => mounted,
-      refreshUi: _refreshUi,
+      refreshUi: _refreshPairingUi,
     );
     _systemActions = SettingsScreenSystemActions(
       controller: controller,
@@ -81,36 +82,57 @@ class _SettingsScreenState extends State<SettingsScreen> {
       isMounted: () => mounted,
       refreshUi: _refreshUi,
     );
-    controller.initialize().then((_) {
-      if (!mounted) return;
-      _refreshUi();
-      _startPairingRefresh();
-      _pairingActions.tryApplyApprovedPairing(context);
-      _showPendingPairingPromptIfNeeded();
-    });
-    _connectionStatusSubscription = controller.connectionStatusStream.listen((
-      _,
-    ) {
-      if (!mounted) return;
-      setState(() {});
-    });
-    _errorSubscription = controller.lastErrorStream.listen((_) {
-      if (!mounted) return;
-      setState(() {});
-    });
-    _avatarSubscription = widget.avatarService.updatesStream.listen((_) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {});
+    _initializeIfVisible();
+  }
+
+  void _initializeIfVisible() {
+    if (!widget.isVisible || _initialization != null) return;
+    _initialization = controller.initialize().then((_) {
+      _initialized = true;
+      if (!mounted || !widget.isVisible) return;
+      _resumeVisiblePairingUi();
     });
   }
 
-  void _startPairingRefresh() {
-    _pairingRefreshTimer?.cancel();
+  void _resumeVisiblePairingUi() {
+    _refreshUi();
+    _pairingActions.tryApplyApprovedPairing(context);
+    _updatePairingPolling();
+    _showPendingPairingPromptIfNeeded();
+  }
+
+  void _updatePairingPolling() {
+    if (!widget.isVisible) {
+      _pairingRefreshTimer?.cancel();
+      _pairingRefreshTimer = null;
+      return;
+    }
+    if (controller.outgoingAccountPairingRequest == null &&
+        !controller.hasActiveAccountPairingSession) {
+      _pairingRefreshTimer?.cancel();
+      _pairingRefreshTimer = null;
+      return;
+    }
+    if (_pairingRefreshTimer != null) {
+      return;
+    }
     _pairingRefreshTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       _pairingActions.tryApplyApprovedPairing(context);
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant SettingsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isVisible == widget.isVisible) return;
+    if (!widget.isVisible) {
+      _updatePairingPolling();
+      return;
+    }
+    _initializeIfVisible();
+    if (_initialized) {
+      _resumeVisiblePairingUi();
+    }
   }
 
   void _showPendingPairingPromptIfNeeded() {
@@ -127,10 +149,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     _pairingRefreshTimer?.cancel();
-    _connectionStatusSubscription?.cancel();
-    _errorSubscription?.cancel();
-    _avatarSubscription?.cancel();
-    controller.dispose();
     super.dispose();
   }
 
@@ -146,8 +164,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         appearanceController: widget.appearanceController,
         localeController: widget.localeController,
         onShowAvatarActions: () => _avatarActions.showAvatarActions(context),
-        onShowAccountPairingSheet: () =>
-            _pairingActions.showAccountPairingSheet(context),
+        onShowAccountPairingSheet: () async {
+          await _pairingActions.showAccountPairingSheet(context);
+          _updatePairingPolling();
+        },
         onScanAccountPairingQr: () =>
             _pairingActions.scanAccountPairingQr(context),
         onOpenAccountDevices: () => _systemActions.openAccountDevices(context),
@@ -165,6 +185,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         },
         onSetAllowMessagesOnlyFromContacts: (value) async {
           await controller.setAllowMessagesOnlyFromContacts(value);
+          _refreshUi();
+        },
+        onSetNotificationTextPreview: (value) async {
+          await controller.setNotificationTextPreviewEnabled(value);
           _refreshUi();
         },
         onOpenBlockedUsers: () => _systemActions.openBlockedUsers(context),
@@ -197,9 +221,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   void _refreshUi() {
-    if (!mounted) {
+    if (!mounted || !widget.isVisible) {
       return;
     }
     setState(() {});
+  }
+
+  void _refreshPairingUi() {
+    _refreshUi();
+    _updatePairingPolling();
   }
 }

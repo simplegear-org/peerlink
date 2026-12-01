@@ -8,6 +8,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import '../../media/application/local_media_access.dart';
 
 import 'package:peerlink/core/relay/relay_transfer_status.dart';
 import 'package:peerlink/features/chat/application/chat_runtime_api.dart';
@@ -33,11 +34,17 @@ class ChatOutboundService {
   late final ChatGroupOutboundHandler _groupOutboundHandler;
 
   ChatOutboundService({
+    Future<String?> Function(String? path)? openMedia,
+    Future<LocalMediaLease?> Function(String? path)? acquireMedia,
+    Future<Uint8List> Function(String path, int maxBytes)? readMediaBytes,
     required this.facade,
     required this.relayMediaTransfer,
     required this.outboundCodec,
   }) {
     _mediaOutboundService = ChatMediaOutboundService(
+      openMedia: openMedia,
+      acquireMedia: acquireMedia,
+      readMediaBytes: readMediaBytes,
       facade: facade,
       relayMediaTransfer: relayMediaTransfer,
     );
@@ -85,7 +92,6 @@ class ChatOutboundService {
   Future<void> sendGroupMessage(
     Chat groupChat,
     Message message, {
-    required Future<void> Function(Chat chat) persistChatSummary,
     required Future<String> Function(Chat chat) ensureGroupKey,
     required Future<Uint8List?> Function({
       required String groupId,
@@ -114,7 +120,6 @@ class ChatOutboundService {
     await _groupOutboundHandler.sendMessage(
       groupChat,
       message,
-      persistChatSummary: persistChatSummary,
       ensureGroupKey: ensureGroupKey,
       encryptGroupBytes: encryptGroupBytes,
       encryptGroupText: encryptGroupText,
@@ -231,7 +236,6 @@ class ChatOutboundService {
     required int fileSizeBytes,
     String? mimeType,
     Message? replyTo,
-    required Future<void> Function(Chat chat) persistChatSummary,
     required List<String> Function(Chat chat) collectGroupRecipients,
     required Future<String> Function(Chat chat) ensureGroupKey,
     required Future<Uint8List?> Function({
@@ -301,7 +305,6 @@ class ChatOutboundService {
       fileSizeBytes: fileSizeBytes,
       mimeType: mimeType,
       replyTo: replyTo,
-      persistChatSummary: persistChatSummary,
       collectGroupRecipients: collectGroupRecipients,
       ensureGroupKey: ensureGroupKey,
       encryptGroupBytes: encryptGroupBytes,

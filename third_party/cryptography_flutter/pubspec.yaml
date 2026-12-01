@@ -1,0 +1,40 @@
+name: cryptography_flutter
+description:
+  Makes 'package:cryptography' use platform APIs in Android, iOS, and Mac OS X. The package can
+  make performance up to 100 times better.
+version: 2.3.4
+homepage: https://github.com/dint-dev/cryptography
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+  flutter: '>=3.13.0'
+
+# Open-source contributors:
+#
+# If you add a dependency to the package, please help
+# readers of pubspec.yaml to understand who maintains it
+# and any other useful information about it.
+dependencies:
+  #
+  # Packages by github.com/dint-dev:
+  #
+  cryptography: ^2.8.1
+
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: '>=3.0.0 <7.0.0' # A large range is needed because we support old Flutter SDKs
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: dev.dint.cryptography_flutter
+        pluginClass: CryptographyFlutterPlugin
+      ios:
+        pluginClass: CryptographyFlutterPlugin
+      macos:
+        pluginClass: CryptographyFlutterPlugin

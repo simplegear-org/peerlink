@@ -89,9 +89,6 @@ class ChatFileQueueService {
     required void Function() refreshQueuedFileStatuses,
     required void Function(String message) logQueue,
   }) {
-    if (chat.isGroup) {
-      return 0;
-    }
     var recovered = 0;
     var changed = false;
     for (var i = 0; i < chat.messages.length; i++) {

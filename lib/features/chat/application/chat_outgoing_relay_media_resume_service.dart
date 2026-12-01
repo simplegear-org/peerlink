@@ -5,8 +5,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import 'package:peerlink/core/runtime/media_path_codec.dart';
 
 import 'package:peerlink/core/messaging/chat_service.dart';
+import 'package:peerlink/core/relay/relay_models.dart';
+import 'package:peerlink/core/runtime/app_file_logger.dart';
+import 'package:peerlink/core/runtime/structured_diagnostic.dart';
 import 'package:peerlink/core/relay/relay_transfer_status.dart';
 import 'package:peerlink/features/chat/application/chat_runtime_api.dart';
 import 'package:peerlink/core/runtime/storage_service.dart';
@@ -22,14 +26,16 @@ class ChatOutgoingRelayMediaResumeService {
 
   ChatOutgoingRelayMediaResumeService({
     required ChatRuntimeApi facade,
-    required SecureStorageBox settingsBox,
+    required ApplicationStateBox settingsBox,
     required ChatOutboundCodec outboundCodec,
+    this.mediaPaths,
   }) : _facade = facade,
        _settingsBox = settingsBox,
        _outboundCodec = outboundCodec;
 
+  final MediaPathCodec? mediaPaths;
   final ChatRuntimeApi _facade;
-  final SecureStorageBox _settingsBox;
+  final ApplicationStateBox _settingsBox;
   final ChatOutboundCodec _outboundCodec;
   final Set<String> _resumeInFlight = <String>{};
 
@@ -119,7 +125,10 @@ class ChatOutgoingRelayMediaResumeService {
         return;
       }
       final state = OutgoingRelayMediaState.fromJson(
-        Map<String, dynamic>.from(value),
+        Map<String, dynamic>.from(value)
+          ..['localFilePath'] =
+              mediaPaths?.resolve(value['localFilePath'] as String?) ??
+              value['localFilePath'],
       );
       if (state != null) {
         result[key] = state;
@@ -132,7 +141,12 @@ class ChatOutgoingRelayMediaResumeService {
     return _settingsBox.put(
       storageKey,
       states.map(
-        (key, value) => MapEntry<String, dynamic>(key, value.toJson()),
+        (key, value) => MapEntry<String, dynamic>(
+          key,
+          value.toJson()
+            ..['localFilePath'] =
+                mediaPaths?.encode(value.localFilePath) ?? value.localFilePath,
+        ),
       ),
     );
   }
@@ -192,6 +206,15 @@ class ChatOutgoingRelayMediaResumeService {
       if (message.incoming || message.kind != MessageKind.file) {
         await forget(state.peerId, state.messageId);
         return;
+      }
+      if (state.targetKind == OutgoingRelayMediaTargetKind.group) {
+        if (!chat.memberPeerIds.contains(_facade.peerId)) {
+          throw RelayGroupMembershipRejected.sender(RelayWriteReceipt.empty);
+        }
+        if (state.recipients?.any((id) => !chat.memberPeerIds.contains(id)) ==
+            true) {
+          throw RelayGroupMembershipRejected.recipient(RelayWriteReceipt.empty);
+        }
       }
 
       await updateFileProgress(
@@ -263,6 +286,34 @@ class ChatOutgoingRelayMediaResumeService {
         'resume relay-media done reason=$reason peer=${state.peerId} '
         'messageId=${state.messageId} blobId=${state.blobId}',
       );
+    } on RelayGroupMembershipRejected catch (error) {
+      AppFileLogger.context.event(
+        DiagnosticEventCode.mediaSend,
+        DiagnosticComponent.chat,
+        DiagnosticStage.recovery,
+        DiagnosticResult.failed,
+        reason: error.diagnosticReason,
+      );
+      await _facade.discardPendingPayload(
+        targetKind: ChatPayloadTargetKind.group,
+        targetId: state.peerId,
+        messageId: state.messageId,
+      );
+      await replaceMessage(
+        state.peerId,
+        state.messageId,
+        (current) => ChatMessageCopy.copy(
+          current,
+          status: MessageStatus.failed,
+          transferStatus:
+              error.diagnosticReason == DiagnosticReason.groupSenderNotMember
+              ? RelayTransferStatus.notGroupMember
+              : RelayTransferStatus.outgoingSendFailed,
+        ),
+      );
+      await forget(state.peerId, state.messageId);
+      clearProgressUpdate(state.peerId, state.messageId);
+      notifyMessageUpdated(state.peerId);
     } catch (error) {
       logQueue(
         'resume relay-media failed reason=$reason peer=${state.peerId} '
@@ -299,6 +350,10 @@ class ChatOutgoingRelayMediaResumeService {
           recipientUserIds: recipients,
           relayServers: relayServers,
           notificationType: notificationType,
+          keyVersion: _outboundCodec.groupSecureKeyVersionHint(
+            state.payloadText,
+            groupId: state.peerId,
+          ),
           relayScopeKind: 'group',
           relayBlobId: state.blobId,
           relayMessageId: state.messageId,

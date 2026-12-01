@@ -5,13 +5,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'package:peerlink/app/composition/chat_contacts_repository_adapter.dart';
+import 'package:peerlink/app/composition/chat_inbound_application_composition.dart';
 import 'package:peerlink/core/relay/relay_media_transfer_service.dart';
 import 'package:peerlink/features/moderation/application/moderation_report_service.dart';
 import 'package:peerlink/features/chat/application/chat_safety_service.dart';
 import 'package:peerlink/features/moderation/application/peer_access_control_service.dart';
 import 'package:peerlink/core/runtime/storage_service.dart';
-import 'package:peerlink/core/security/group_key_service.dart';
-import 'package:peerlink/core/security/group_message_crypto_service.dart';
 import 'package:peerlink/features/chat/application/chat_contacts_service.dart';
 import 'package:peerlink/features/chat/application/chat_cleanup_coordinator.dart';
 import 'package:peerlink/features/chat/application/chat_cleanup_api.dart';
@@ -25,16 +24,13 @@ import 'package:peerlink/features/chat/application/chat_file_queue_service.dart'
 import 'package:peerlink/features/chat/application/chat_file_send_coordinator.dart';
 import 'package:peerlink/features/chat/application/chat_file_transfer_coordinator.dart';
 import 'package:peerlink/features/chat/application/chat_group_crypto_coordinator.dart';
-import 'package:peerlink/features/chat/application/chat_group_flow_service.dart';
-import 'package:peerlink/features/chat/application/chat_group_inbound_coordinator.dart';
+import 'package:peerlink/features/chat/domain/chat.dart';
 import 'package:peerlink/features/chat/application/chat_group_outbound_coordinator.dart';
 import 'package:peerlink/features/chat/application/chat_group_service.dart';
 import 'package:peerlink/features/chat/application/chat_groups_api.dart';
 import 'package:peerlink/features/chat/application/chat_history_api.dart';
 import 'package:peerlink/features/chat/application/chat_history_load_coordinator.dart';
 import 'package:peerlink/features/chat/application/chat_incoming_media_restore_coordinator.dart';
-import 'package:peerlink/features/chat/application/chat_inbound_classifier.dart';
-import 'package:peerlink/features/chat/application/chat_inbound_service.dart';
 import 'package:peerlink/features/chat/application/chat_inbound_subscription_coordinator.dart';
 import 'package:peerlink/features/chat/application/chat_media_restore_service.dart';
 import 'package:peerlink/features/chat/application/chat_media_api.dart';
@@ -51,11 +47,11 @@ import 'package:peerlink/features/chat/application/chat_receipt_service.dart';
 import 'package:peerlink/features/chat/application/chat_reply_metadata_resolver.dart';
 import 'package:peerlink/features/chat/application/chat_runtime_api.dart';
 import 'package:peerlink/features/chat/application/chat_safety_api.dart';
-import 'package:peerlink/features/chat/application/chat_summary_service.dart';
 import 'package:peerlink/features/chat/infrastructure/chat_repository.dart';
 import 'package:peerlink/features/chat/infrastructure/chat_summary_store.dart';
 import 'package:peerlink/features/contacts/infrastructure/contacts_repository.dart';
 import 'package:peerlink/features/profile/application/profile_inbound_handler.dart';
+import 'package:peerlink/features/profile/infrastructure/stored_peer_display_names.dart';
 import 'package:peerlink/features/moderation/infrastructure/storage_moderation_report_outbox.dart';
 
 class ChatControllerComposition {
@@ -87,13 +83,10 @@ class ChatControllerComposition {
     final setStatus = connectionState.setStatus;
     final nextLocalMessageId = messageState.nextLocalMessageId;
     final findMessage = messageState.findMessage;
-    final appendMessage = messageState.appendMessage;
     final replaceMessage = messageState.replaceMessage;
     final removeMessage = messageState.removeMessage;
     final removeMessageWithMediaCleanup =
         messageState.removeMessageWithMediaCleanup;
-    final removeMessageByAuthorWithMediaCleanup =
-        messageState.removeMessageByAuthorWithMediaCleanup;
     final deleteManagedMediaForMessage =
         messageState.deleteManagedMediaForMessage;
     final updateMessageStatusById = messageState.updateMessageStatusById;
@@ -107,23 +100,8 @@ class ChatControllerComposition {
     final forgetOutgoingRelayMediaState =
         mediaState.forgetOutgoingRelayMediaState;
     final transferStatusForError = mediaState.transferStatusForError;
-    final restoreMediaInBackground = mediaState.restoreMediaInBackground;
-    final restoreGroupBlobText = mediaState.restoreGroupBlobText;
-    final handleIncomingGroupMembersUpdate =
-        groupState.handleIncomingGroupMembersUpdate;
     final rememberDeletedGroup = groupState.rememberDeletedGroup;
     final runGroupKeyGc = groupState.runGroupKeyGc;
-    final isGroupDeleted = groupState.isGroupDeleted;
-    final restoreDeletedGroup = groupState.restoreDeletedGroup;
-    final decryptGroupText = groupState.decryptGroupText;
-    final decryptGroupBytes = groupState.decryptGroupBytes;
-    final saveGroupAvatarBytes = groupState.saveGroupAvatarBytes;
-    final rotateGroupKey = groupState.rotateGroupKey;
-    final syncGroupMembershipWithRelay =
-        groupState.syncGroupMembershipWithRelay;
-    final broadcastGroupMembersUpdate = groupState.broadcastGroupMembersUpdate;
-    final deleteChatLocal = groupState.deleteChatLocal;
-    final isGroupDeletePayload = groupState.isGroupDeletePayload;
     final syncBadgeCount = notifications.syncBadgeCount;
     final notifyMessageUpdated = notifications.notifyMessageUpdated;
     final isMessageUpdatesClosed = notifications.isMessageUpdatesClosed;
@@ -137,53 +115,59 @@ class ChatControllerComposition {
     final resumeInterruptedIncomingMediaQueue =
         lifecycle.resumeInterruptedIncomingMediaQueue;
     final waitUntilReady = lifecycle.waitUntilReady;
-    final handleIncomingDirectBlobRef = inbound.handleIncomingDirectBlobRef;
-    final handleIncomingMessageReceipt = inbound.handleIncomingMessageReceipt;
-    final decodeAccountPairRequest = accountPayloads.decodeAccountPairRequest;
-    final decodeAccountPairApproval = accountPayloads.decodeAccountPairApproval;
-    final decodeAccountPairRejection =
-        accountPayloads.decodeAccountPairRejection;
-    final decodeAccountMembershipUpdate =
-        accountPayloads.decodeAccountMembershipUpdate;
     late final ChatHistoryApi historyApi;
     Future<void> persistLoadedChat(String peerId) =>
         historyApi.persistLoadedChat(peerId);
     void schedulePersistLoadedChat(String peerId) =>
         historyApi.schedulePersistLoadedChat(peerId);
     final settingsBox = storage.getSettings();
-    final groupMetaBox = storage.getGroupMeta();
-    final contactsRepository = ContactsRepository(storage: storage);
+    final contactsRepository = ContactsRepository(
+      storage: storage,
+      displayNames: StoredPeerDisplayNames.create(storage),
+    );
     final accessControl = PeerAccessControlService(
       settingsBox: settingsBox,
       contactsRepository: contactsRepository,
     );
-    final groupKeyService = GroupKeyService.forSecureStorageBox(
-      storage.getGroupKeys(),
+    late final ChatControllerLifecycleService keyLifecycle;
+    late final ChatGroupService groupService;
+    final inboundDependencies = ChatInboundApplicationComposition.create(
+      onDeliveryPending: () => keyLifecycle.keyDeliveryPending(),
+      onAcknowledgementsPending: () =>
+          keyLifecycle.keyAcknowledgementsPending(),
+      confirmMemberLeave: (groupId, peerId) =>
+          groupService.removeGroupParticipants(
+            groupId: groupId,
+            participantPeerIds: [peerId],
+            chats: chats,
+            persistChatSummary: persistChatSummary,
+            notifyMessageUpdated: notifyMessageUpdated,
+          ),
+      nextLocalMessageId: nextLocalMessageId,
+      storage: storage,
+      runtime: runtime,
+      account: runtime,
+      profile: avatarService,
+      chats: chats,
+      onMessageUpdated: notifyMessageUpdated,
+      onNewMessage: notifyNewMessage,
+      restoreMedia: mediaState.restoreMediaInBackground,
     );
+    final groupKeyService = inboundDependencies.state.keys;
     final outboundCodec = ChatOutboundCodec(
       localPeerIdProvider: () => runtime.peerId,
     );
     const summaryStore = ChatDatabaseSummaryStore();
     final outboundService = ChatOutboundService(
+      acquireMedia: storage.acquireMedia,
+      readMediaBytes: storage.readMediaBytes,
       facade: runtime,
       relayMediaTransfer: relayMediaTransfer,
       outboundCodec: outboundCodec,
     );
-    final groupFlowService = ChatGroupFlowService(
-      facade: runtime,
-      groupKeyService: groupKeyService,
-      outboundCodec: outboundCodec,
-      nextLocalMessageId: nextLocalMessageId,
-    );
-    final summaryService = ChatSummaryService(
-      summaryStore: summaryStore,
-      settingsBox: settingsBox,
-      groupMetaBox: groupMetaBox,
-    );
-    final groupMessageCryptoService = GroupMessageCryptoService(
-      groupKeyService: groupKeyService,
-      securePayloadPrefix: ChatOutboundCodec.groupSecurePrefix,
-    );
+    final groupFlowService = inboundDependencies.groupFlow;
+    final summaryService = inboundDependencies.state.summaries;
+    final groupMessageCryptoService = inboundDependencies.state.crypto;
     final repository = ChatRepository(
       storage: storage,
       ensureChat: ensureChat,
@@ -191,43 +175,32 @@ class ChatControllerComposition {
       isInitialUnreadAnchor: isInitialUnreadAnchor,
       summaryStore: summaryStore,
     );
-    final inboundClassifier = ChatInboundClassifier(
-      decodeGroupInvitePayload: outboundCodec.decodeGroupInvitePayload,
-      decodeGroupKeyPayload: outboundCodec.decodeGroupKeyPayload,
-      decodeGroupDeletePayload: outboundCodec.decodeGroupDeletePayload,
-      decodeGroupChatDeletePayload: outboundCodec.decodeGroupChatDeletePayload,
-      decodeGroupMembersPayload: outboundCodec.decodeGroupMembersPayload,
-      decodeGroupMessagePayload: outboundCodec.decodeGroupMessagePayload,
-      decodeGroupSecurePayloadRaw: outboundCodec.decodeGroupSecurePayloadRaw,
-      decodeGroupKeyRequestPayload: outboundCodec.decodeGroupKeyRequestPayload,
-      decodeDirectBlobRefPayload: outboundCodec.decodeDirectBlobRefPayload,
-      decodeGroupBlobRefPayload: outboundCodec.decodeGroupBlobRefPayload,
-      decodeMessageReceiptPayload: outboundCodec.decodeMessageReceiptPayload,
-      decodeAccountPairRequestPayload: decodeAccountPairRequest,
-      decodeAccountPairApprovalPayload: decodeAccountPairApproval,
-      decodeAccountPairRejectionPayload: decodeAccountPairRejection,
-      decodeAccountMembershipUpdatePayload: decodeAccountMembershipUpdate,
-    );
-    final inboundService = ChatInboundService(
-      facade: runtime,
-      settingsBox: settingsBox,
-      avatarService: avatarService,
-      inboundClassifier: inboundClassifier,
-      accessControl: accessControl,
-    );
+    final inboundService = inboundDependencies.inbound;
     final fileQueueService = ChatFileQueueService();
     final relayMediaRetry = RelayMediaRetryCoordinator(
       settingsBox: settingsBox,
     );
-    final mediaThumbnailService = const ChatMediaThumbnailService();
+    final mediaThumbnailService = ChatMediaThumbnailService(
+      acquireMedia: storage.acquireMedia,
+      saveMediaFile: storage.saveMediaFile,
+      findThumbnail: storage.findMediaThumbnail,
+      linkThumbnail: storage.linkMediaThumbnail,
+    );
     final directMediaCryptoService = ChatDirectMediaCryptoService(
       encryptBytes: runtime.encryptDirectBytes,
       decryptBytes: runtime.decryptDirectBytes,
     );
     final mediaRestoreService = ChatMediaRestoreService(
+      recoverLocalMedia: storage.recoverMediaFromLegacy,
       relayMediaTransfer: relayMediaTransfer,
       relayMediaRetry: relayMediaRetry,
       findMessage: findMessage,
+      hasGroupBlobKey: (groupId, version) =>
+          groupFlowService.hasOrRequestBlobKey(
+            groupId,
+            version,
+            chats[groupId] ?? summaryService.knownGroupChat(groupId),
+          ),
       replaceMessage: replaceMessage,
       updateFileProgress: updateFileProgress,
       saveMediaBytes:
@@ -284,7 +257,6 @@ class ChatControllerComposition {
       groupFlowService: groupFlowService,
       outboundCodec: outboundCodec,
       storage: storage,
-      persistChatSummary: persistChatSummary,
       ensureGroupKey: groupCryptoCoordinator.ensureGroupKey,
       encryptGroupBytes: groupCryptoCoordinator.encryptGroupBytes,
       encryptGroupText: groupCryptoCoordinator.encryptGroupText,
@@ -302,7 +274,6 @@ class ChatControllerComposition {
       setStatus: setStatus,
       notifyMessageUpdated: notifyMessageUpdated,
       updateMessageStatusById: updateMessageStatusById,
-      handleIncomingGroupMembersUpdate: handleIncomingGroupMembersUpdate,
     );
     final fileTransferCoordinator = ChatFileTransferCoordinator(
       fileQueueService: fileQueueService,
@@ -330,6 +301,8 @@ class ChatControllerComposition {
       sendGroupFile: groupOutboundCoordinator.sendGroupFile,
     );
     final fileSendCoordinator = ChatFileSendCoordinator(
+      commitBeforeEnqueue: true,
+      cleanupPickedMedia: storage.cleanupPickedMedia,
       fileTransferCoordinator: fileTransferCoordinator,
       ensureChatLoaded: ensureChatLoaded,
       ensureChat: (peerId) => ensureChat(peerId),
@@ -375,6 +348,7 @@ class ChatControllerComposition {
       fileProgressCoordinator: fileProgressCoordinator,
       incomingMediaRestoreCoordinator: incomingMediaRestoreCoordinator,
       outgoingRelayMediaResumeService: ChatOutgoingRelayMediaResumeService(
+        mediaPaths: storage.mediaPaths,
         facade: runtime,
         settingsBox: settingsBox,
         outboundCodec: outboundCodec,
@@ -418,7 +392,6 @@ class ChatControllerComposition {
     );
     final historyLoadCoordinator = ChatHistoryLoadCoordinator(
       storage: storage,
-      facade: runtime,
       groupKeyService: groupKeyService,
       chatRepository: repository,
       chatSummaryStore: summaryStore,
@@ -456,62 +429,14 @@ class ChatControllerComposition {
       notifyMessageUpdated: notifyMessageUpdated,
     );
     final cleanupApi = ChatControllerCleanupApi(cleanupCoordinator);
-    final groupInboundCoordinator = ChatGroupInboundCoordinator(
-      facade: runtime,
-      inboundService: inboundService,
-      inboundClassifier: inboundClassifier,
-      chatSummaryService: summaryService,
-      groupFlowService: groupFlowService,
-      groupKeyService: groupKeyService,
-      outboundCodec: outboundCodec,
-      chats: chats,
-      isGroupDeleted: isGroupDeleted,
-      restoreDeletedGroup: restoreDeletedGroup,
-      persistChatSummary: persistChatSummary,
-      appendMessage: appendMessage,
-      removeMessageByAuthorWithMediaCleanup:
-          removeMessageByAuthorWithMediaCleanup,
-      notifyMessageUpdated: notifyMessageUpdated,
-      notifyNewMessage: notifyNewMessage,
-      unreadMessagesCount: unreadMessagesCount,
-      decryptGroupText: decryptGroupText,
-      decryptGroupBytes: decryptGroupBytes,
-      decodeGroupBlobBytes: decodeGroupBlobBytes,
-      saveGroupAvatarBytes: saveGroupAvatarBytes,
-      rotateGroupKey: rotateGroupKey,
-      syncGroupMembershipWithRelay: syncGroupMembershipWithRelay,
-      broadcastGroupMembersUpdate: broadcastGroupMembersUpdate,
-      deleteChatLocal: deleteChatLocal,
-      restoreGroupBlobText: restoreGroupBlobText,
-      restoreMediaInBackground: restoreMediaInBackground,
-    );
+    final groupInboundCoordinator = inboundDependencies.groups;
+    final inboundApplicationService = inboundDependencies.service;
     final inboundSubscriptionCoordinator = ChatInboundSubscriptionCoordinator(
       facade: runtime,
-      inboundService: inboundService,
+      applicationService: inboundApplicationService,
       waitUntilReady: waitUntilReady,
-      isGroupDeletePayload: isGroupDeletePayload,
-      handleIncomingGroupInvite: groupInboundCoordinator.handleInvite,
-      handleIncomingGroupKey: groupInboundCoordinator.handleKey,
-      handleIncomingGroupKeyRequest: groupInboundCoordinator.handleKeyRequest,
-      handleIncomingGroupDelete: groupInboundCoordinator.handleDelete,
-      handleIncomingGroupChatDelete: groupInboundCoordinator.handleChatDelete,
-      handleIncomingGroupMembersUpdate:
-          groupInboundCoordinator.handleMembersUpdate,
-      handleIncomingGroupMessage: groupInboundCoordinator.handleMessage,
-      handleIncomingGroupSecureMessage:
-          groupInboundCoordinator.handleSecureMessage,
-      handleIncomingDirectBlobRef: handleIncomingDirectBlobRef,
-      handleIncomingMessageReceipt: handleIncomingMessageReceipt,
-      removeMessageWithMediaCleanup: removeMessageWithMediaCleanup,
-      removeMessageByAuthorWithMediaCleanup:
-          removeMessageByAuthorWithMediaCleanup,
-      setStatus: setStatus,
-      appendMessage: appendMessage,
-      unreadMessagesCount: unreadMessagesCount,
-      notifyMessageUpdated: notifyMessageUpdated,
-      notifyNewMessage: notifyNewMessage,
     );
-    final groupService = ChatGroupService(
+    groupService = ChatGroupService(
       facade: runtime,
       storage: storage,
       groupFlowService: groupFlowService,
@@ -582,10 +507,24 @@ class ChatControllerComposition {
           notifyMessageUpdated: notifyMessageUpdated,
           setStatus: setStatus,
         ),
-        lifecycleService: ChatControllerLifecycleService(
+        lifecycleService: keyLifecycle = ChatControllerLifecycleService(
           facade: runtime,
+          retryKeyDeliveries: () async {
+            await waitUntilReady();
+            Chat? resolve(String id) =>
+                chats[id] ?? summaryService.knownGroupChat(id);
+            return groupService.retryPendingKeyWork(
+              resolve,
+              persistChatSummary,
+              notifyMessageUpdated,
+            );
+          },
           setPeerStatus: setStatus,
           syncBadgeCount: syncBadgeCount,
+          reconcileExternalSummaries: () async {
+            await waitUntilReady();
+            await historyApi.reconcileExternalSummaries();
+          },
           logQueue: logQueue,
           resumeRecoverableFileQueue: resumeRecoverableFileQueue,
           resumePendingOutgoingRelayMedia: resumePendingOutgoingRelayMedia,

@@ -342,13 +342,13 @@ class BootstrapSignalingService implements SignalingService {
 
     _state.lastError = next;
     _state.errorController.add(next);
-    _log('error=$next');
+    _log('error present=${next != null}');
   }
 
   void _log(String message) {
     final now = DateTime.now().toIso8601String();
     AppFileLogger.log(
-      '[bootstrap][$_selfPeerId][${_state.logSeq++}][$now] $message',
+      '[bootstrap][${_state.logSeq++}][$now] $message',
       name: 'BootstrapSignaling',
     );
   }

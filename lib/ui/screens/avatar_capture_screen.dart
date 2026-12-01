@@ -35,15 +35,29 @@ class _AvatarCaptureScreenState extends State<AvatarCaptureScreen> {
   Future<void> _initializeCamera() async {
     try {
       await _renderer.initialize();
-      _stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
-        'audio': false,
-        'video': <String, dynamic>{
-          'facingMode': 'user',
-          'width': 640,
-          'height': 640,
+      if (!mounted) {
+        await _renderer.dispose();
+        return;
+      }
+      final stream = await navigator.mediaDevices.getUserMedia(
+        <String, dynamic>{
+          'audio': false,
+          'video': <String, dynamic>{
+            'facingMode': 'user',
+            'width': 640,
+            'height': 640,
+          },
         },
-      });
-      _renderer.srcObject = _stream;
+      );
+      if (!mounted) {
+        for (final track in stream.getTracks()) {
+          await track.stop();
+        }
+        await stream.dispose();
+        return;
+      }
+      _stream = stream;
+      _renderer.srcObject = stream;
     } catch (error) {
       _error = '$error';
       _cameraError = true;

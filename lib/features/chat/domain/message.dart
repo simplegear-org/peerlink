@@ -23,6 +23,7 @@ class Message {
   final String? senderPeerId;
   final bool incoming;
   final DateTime timestamp;
+  final DateTime? mediaReceivedAt;
   final MessageKind kind;
   final String? fileName;
   final String? mimeType;
@@ -52,6 +53,7 @@ class Message {
     this.senderPeerId,
     required this.incoming,
     required this.timestamp,
+    this.mediaReceivedAt,
     this.kind = MessageKind.text,
     this.fileName,
     this.mimeType,
@@ -95,6 +97,9 @@ class Message {
       senderPeerId: json['senderPeerId'] as String?,
       incoming: json['incoming'] as bool,
       timestamp: DateTime.parse(json['timestamp'] as String),
+      mediaReceivedAt: DateTime.tryParse(
+        json['mediaReceivedAt'] as String? ?? '',
+      ),
       kind: MessageKind.values.firstWhere(
         (value) => value.name == (json['kind'] as String? ?? 'text'),
         orElse: () => MessageKind.text,
@@ -150,6 +155,7 @@ class Message {
       'senderPeerId': senderPeerId,
       'incoming': incoming,
       'timestamp': timestamp.toIso8601String(),
+      'mediaReceivedAt': mediaReceivedAt?.toIso8601String(),
       'kind': kind.name,
       'fileName': fileName,
       'mimeType': mimeType,
@@ -182,6 +188,7 @@ class Message {
       'senderPeerId': senderPeerId,
       'incoming': incoming,
       'timestamp': timestamp.toIso8601String(),
+      'mediaReceivedAt': mediaReceivedAt?.toIso8601String(),
       'kind': kind.name,
       'fileName': fileName,
       'mimeType': mimeType,
@@ -214,6 +221,7 @@ class Message {
       'senderPeerId': senderPeerId,
       'incoming': incoming,
       'timestamp': timestamp.toIso8601String(),
+      'mediaReceivedAt': mediaReceivedAt?.toIso8601String(),
       'kind': kind.name,
       'fileName': fileName,
       'mimeType': mimeType,

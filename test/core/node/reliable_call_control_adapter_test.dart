@@ -87,7 +87,21 @@ class _FakeChatService implements ChatService {
     required String groupId,
     required String ownerPeerId,
     required List<String> memberPeerIds,
+    int? delegationVersion,
+    List<String> adminPeerIds = const <String>[],
+    String? memberAction,
+    List<String> changedPeerIds = const <String>[],
+    Map<String, dynamic>? adminDelegation,
+    bool requireConfirmation = false,
   }) async {}
+
+  @override
+  Future<List<Map<String, dynamic>>> issueGroupAdminDelegations({
+    required String groupId,
+    required String ownerPeerId,
+    required List<String> adminPeerIds,
+    required int delegationVersion,
+  }) async => const [];
 
   @override
   Future<String> uploadBlob({

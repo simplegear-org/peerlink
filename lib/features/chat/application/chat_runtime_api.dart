@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'package:peerlink/core/node/node_capability_apis.dart';
+import 'package:peerlink/features/chat/application/chat_inbound_ports.dart';
 
 abstract interface class ChatRuntimeApi
     implements
@@ -13,4 +14,6 @@ abstract interface class ChatRuntimeApi
         NetworkApi,
         CallsApi,
         ModerationApi,
-        RuntimeEventsApi {}
+        RuntimeEventsApi,
+        InboundAccountPort,
+        GroupFlowRuntimePort {}

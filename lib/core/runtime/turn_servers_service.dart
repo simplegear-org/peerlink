@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import 'server_endpoint_normalizer.dart';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -23,22 +24,27 @@ class TurnServersService implements ServerAvailabilityProvider {
   static const _storageKey = 'turn_servers';
   static const _healthyProbeInterval = Duration(seconds: 10);
   static const _defaultProbeTimeout = Duration(seconds: 4);
-  static const _defaultTurnPort = 3478;
 
   final NetworkApi facade;
   final StorageService storage;
   final Duration _probeTimeout;
+  final Future<List<InternetAddress>> Function(String host) _lookup;
   late final ServerAvailabilityPoller _poller;
   final TurnPriorityFailurePolicy _priorityPolicy = TurnPriorityFailurePolicy();
 
   final List<TurnServerConfig> servers = <TurnServerConfig>[];
   bool _disposed = false;
+  bool _probingPaused = false;
+  final _activeProbes = <_TurnProbeCancellation>{};
+  static const _maxParallelAlternatives = 4;
 
   TurnServersService({
     required this.facade,
     required this.storage,
     Duration probeTimeout = _defaultProbeTimeout,
-  }) : _probeTimeout = probeTimeout {
+    Future<List<InternetAddress>> Function(String host)? lookup,
+  }) : _probeTimeout = probeTimeout,
+       _lookup = lookup ?? InternetAddress.lookup {
     _poller = ServerAvailabilityPoller(
       providerKey: providerKey,
       serverKeysProvider: () =>
@@ -50,7 +56,7 @@ class TurnServersService implements ServerAvailabilityProvider {
     );
   }
 
-  SecureStorageBox get _settings => storage.getSettings();
+  ApplicationStateBox get _settings => storage.getSettings();
 
   @override
   String get providerKey => 'turn';
@@ -59,11 +65,16 @@ class TurnServersService implements ServerAvailabilityProvider {
   List<String> get serverKeys =>
       List<String>.unmodifiable(servers.map((entry) => entry.url));
 
-  @override
-  Future<void> initialize() async {
+  /// Restores durable configuration without probes or runtime operations.
+  void restoreLocal() {
     servers
       ..clear()
       ..addAll(_load());
+  }
+
+  @override
+  Future<void> initialize() async {
+    restoreLocal();
     _logServers('initialize:loaded', servers);
     _poller.syncKeys();
     await _persist();
@@ -250,6 +261,24 @@ class TurnServersService implements ServerAvailabilityProvider {
     await _poller.refreshAvailability();
   }
 
+  void pauseProbing() {
+    _probingPaused = true;
+    _poller.pause();
+    _cancelProbes();
+  }
+
+  void resumeProbing() {
+    if (_disposed) return;
+    _probingPaused = false;
+    _poller.resume();
+  }
+
+  void _cancelProbes() {
+    for (final probe in _activeProbes.toList()) {
+      probe.cancel();
+    }
+  }
+
   Future<void> refreshAvailabilityFor(List<String> selectedUrls) async {
     if (_disposed) {
       return;
@@ -261,6 +290,7 @@ class TurnServersService implements ServerAvailabilityProvider {
   void dispose() {
     _disposed = true;
     _poller.dispose();
+    _cancelProbes();
   }
 
   List<TurnServerConfig> _load() {
@@ -340,50 +370,15 @@ class TurnServersService implements ServerAvailabilityProvider {
     );
   }
 
-  static String? normalizeTurnsEndpoint(String input) {
-    final raw = input.trim();
-    if (raw.isEmpty) {
-      return null;
-    }
-    if (raw.contains(';')) {
-      return null;
-    }
-
-    final candidate = _turnUriCandidate(raw);
-    final uri = Uri.tryParse(candidate);
-    if (uri == null) {
-      return null;
-    }
-
-    final host = uri.host.trim();
-    if (host.isEmpty || uri.userInfo.isNotEmpty || uri.fragment.isNotEmpty) {
-      return null;
-    }
-
-    if (!ServerRuntimeUtils.isSafeHost(host)) {
-      return null;
-    }
-
-    final scheme = raw.toLowerCase().startsWith('turns:') ? 'turns' : 'turn';
-    final buffer = StringBuffer()..write('$scheme:');
-    ServerRuntimeUtils.writeUriHost(buffer, host);
-    final defaultPort = scheme == 'turns' ? 5349 : _defaultTurnPort;
-    final normalizedPort = uri.hasPort ? uri.port : defaultPort;
-    final transport = _normalizeTurnTransport(uri.queryParameters['transport']);
-    buffer.write(':$normalizedPort');
-    buffer.write('?transport=$transport');
-    return buffer.toString();
-  }
-
-  static String _normalizeTurnTransport(String? raw) {
-    final value = (raw ?? '').trim().toLowerCase();
-    if (value == 'udp') {
-      return 'udp';
-    }
-    return 'tcp';
-  }
+  static String? normalizeTurnsEndpoint(String input) =>
+      ServerEndpointNormalizer.normalizeTurn(input);
 
   Future<ServerAvailability> _probeServer(String rawUrl) async {
+    if (_disposed || _probingPaused) {
+      return const ServerAvailability.unknown();
+    }
+    final cancellation = _TurnProbeCancellation();
+    _activeProbes.add(cancellation);
     try {
       final segments = rawUrl
           .split(';')
@@ -397,16 +392,43 @@ class TurnServersService implements ServerAvailabilityProvider {
         );
       }
 
-      String? lastError;
-      for (final segment in segments) {
-        final error = await _probeTurnSegment(segment);
-        if (error == null) {
-          return ServerAvailability.available(checkedAt: DateTime.now());
+      var succeeded = false;
+      var next = 0;
+      final errors = List<String?>.filled(segments.length, null);
+      Future<void> worker() async {
+        while (!cancellation.isCancelled && next < segments.length) {
+          final index = next++;
+          try {
+            errors[index] = await _probeTurnSegment(
+              segments[index],
+              cancellation,
+            );
+          } catch (error) {
+            errors[index] = ServerRuntimeUtils.shortError(error);
+          }
+          if (!cancellation.isCancelled && errors[index] == null) {
+            succeeded = true;
+            cancellation.cancel();
+          }
         }
-        lastError = error;
+      }
+
+      // Keep the per-key poller slot until admitted workers settle.
+      await Future.wait(List.generate(
+        min(_maxParallelAlternatives, segments.length),
+        (_) => worker(),
+      ));
+      if (_disposed ||
+          _probingPaused ||
+          (cancellation.isCancelled && !succeeded)) {
+        return const ServerAvailability.unknown();
+      }
+      final error = succeeded ? null : errors.last;
+      if (error == null) {
+        return ServerAvailability.available(checkedAt: DateTime.now());
       }
       return ServerAvailability.unavailable(
-        error: ServerRuntimeUtils.shortError(lastError ?? 'no response'),
+        error: error,
         checkedAt: DateTime.now(),
       );
     } catch (error) {
@@ -414,10 +436,17 @@ class TurnServersService implements ServerAvailabilityProvider {
         error: ServerRuntimeUtils.shortError(error),
         checkedAt: DateTime.now(),
       );
+    } finally {
+      cancellation.cancel();
+      _activeProbes.remove(cancellation);
     }
   }
 
-  Future<String?> _probeTurnSegment(String segment) async {
+  Future<String?> _probeTurnSegment(
+    String segment,
+    _TurnProbeCancellation cancellation,
+  ) async {
+    if (cancellation.isCancelled) return 'probe cancelled';
     Uri uri;
     String scheme;
     String host;
@@ -440,64 +469,39 @@ class TurnServersService implements ServerAvailabilityProvider {
     if (!_isSafeTurnHost(host)) {
       return 'invalid TURN host';
     }
-    if (scheme == 'turns') {
-      try {
-        final socket = await _secureSocketWithTimeout(
-          host,
-          port,
-          allowBadCertificate: ServerRuntimeUtils.isIpAddressHost(host),
-        );
-        if (socket == null) {
-          return 'turns probe timeout';
-        }
-        final ok = await _probeStreamSocket(socket);
-        return ok ? null : 'turns probe timeout';
-      } catch (error) {
-        return ServerRuntimeUtils.shortError(error);
+    if (scheme == 'turns' || transport == 'tcp' || transport.isEmpty) {
+      final elapsed = Stopwatch()..start();
+      final tls = scheme == 'turns';
+      final failure = tls ? 'turns probe timeout' : 'tcp probe timeout';
+      final task = tls
+          ? SecureSocket.startConnect(
+              host,
+              port,
+              onBadCertificate: (_) => ServerRuntimeUtils.isIpAddressHost(host),
+            )
+          : Socket.startConnect(host, port);
+      final socket = await _connectionTaskWithTimeout(task, cancellation);
+      final budget = _probeTimeout - elapsed.elapsed;
+      if (socket == null) return failure;
+      if (cancellation.isCancelled || budget <= Duration.zero) {
+        socket.destroy();
+        return failure;
       }
-    }
-
-    if (transport == 'tcp' || transport.isEmpty) {
-      try {
-        final socket = await _socketWithTimeout(host, port);
-        if (socket == null) {
-          return 'tcp probe timeout';
-        }
-        final ok = await _probeStreamSocket(socket);
-        return ok ? null : 'tcp probe timeout';
-      } catch (error) {
-        return ServerRuntimeUtils.shortError(error);
-      }
+      final ok = await _probeStreamSocket(socket, budget, cancellation);
+      return ok ? null : failure;
     }
 
     if (transport == 'udp') {
-      final ok = await _probeUdp(host, port);
+      final ok = await _probeUdp(host, port, cancellation);
       return ok ? null : 'udp probe timeout';
     }
 
     return 'unsupported transport=$transport';
   }
 
-  Future<Socket?> _socketWithTimeout(String host, int port) {
-    return _connectionTaskWithTimeout(Socket.startConnect(host, port));
-  }
-
-  Future<SecureSocket?> _secureSocketWithTimeout(
-    String host,
-    int port, {
-    required bool allowBadCertificate,
-  }) {
-    return _connectionTaskWithTimeout(
-      SecureSocket.startConnect(
-        host,
-        port,
-        onBadCertificate: (_) => allowBadCertificate,
-      ),
-    );
-  }
-
   Future<T?> _connectionTaskWithTimeout<T extends Socket>(
     Future<ConnectionTask<T>> taskFuture,
+    _TurnProbeCancellation cancellation,
   ) {
     final completer = Completer<T?>();
     Timer? timeoutTimer;
@@ -523,6 +527,7 @@ class TurnServersService implements ServerAvailabilityProvider {
     }
 
     timeoutTimer = Timer(_probeTimeout, completeAsTimeout);
+    final detach = cancellation.listen(completeAsTimeout);
 
     try {
       taskFuture.then((nextTask) {
@@ -545,28 +550,14 @@ class TurnServersService implements ServerAvailabilityProvider {
       completeError(error, stackTrace);
     }
 
-    return completer.future.whenComplete(() => timeoutTimer?.cancel());
+    return completer.future.whenComplete(() {
+      timeoutTimer?.cancel();
+      detach();
+    });
   }
 
   bool _isSafeTurnHost(String host) {
     return ServerRuntimeUtils.isSafeHost(host);
-  }
-
-  static String _turnUriCandidate(String raw) {
-    final lower = raw.toLowerCase();
-    if (lower.startsWith('turns:')) {
-      final rest = raw.substring('turns:'.length);
-      return '//$rest';
-    }
-    if (lower.startsWith('turn:')) {
-      final rest = raw.substring('turn:'.length);
-      return '//$rest';
-    }
-    if (raw.contains('://')) {
-      final hostPort = raw.substring(raw.indexOf('://') + 3);
-      return '//$hostPort';
-    }
-    return '//$raw';
   }
 
   String _extractTurnHost(Uri uri) {
@@ -618,7 +609,11 @@ class TurnServersService implements ServerAvailabilityProvider {
     return int.tryParse(path.substring(lastColon + 1).trim()) ?? defaultPort;
   }
 
-  Future<bool> _probeUdp(String host, int port) async {
+  Future<bool> _probeUdp(
+    String host,
+    int port,
+    _TurnProbeCancellation cancellation,
+  ) {
     RawDatagramSocket? socket;
     StreamSubscription<RawSocketEvent>? subscription;
     final completer = Completer<bool>();
@@ -646,52 +641,58 @@ class TurnServersService implements ServerAvailabilityProvider {
       complete(false);
     });
 
-    try {
-      final addresses = await InternetAddress.lookup(host);
-      if (timedOut) {
-        return await completer.future;
-      }
-      if (addresses.isEmpty) {
-        complete(false);
-        return await completer.future;
-      }
-      final target = addresses.first;
-      socket = await RawDatagramSocket.bind(
-        target.type == InternetAddressType.IPv6
-            ? InternetAddress.anyIPv6
-            : InternetAddress.anyIPv4,
-        0,
-      );
-      if (timedOut) {
-        cleanup();
-        return await completer.future;
-      }
-      socket.readEventsEnabled = true;
+    final detach = cancellation.listen(() {
+      timedOut = true;
+      complete(false);
+    });
 
-      subscription = socket.listen((event) {
-        if (event != RawSocketEvent.read || completer.isCompleted) {
+    Future<void> setup() async {
+      try {
+        if (timedOut) return;
+        final addresses = await _lookup(host);
+        if (timedOut) return;
+        if (addresses.isEmpty) {
+          complete(false);
           return;
         }
-        final datagram = socket?.receive();
-        if (datagram == null) {
+        final target = addresses.first;
+        final bound = socket = await RawDatagramSocket.bind(
+          target.type == InternetAddressType.IPv6
+              ? InternetAddress.anyIPv6
+              : InternetAddress.anyIPv4,
+          0,
+        );
+        if (timedOut) {
+          cleanup();
           return;
         }
-        if (datagram.address == target && datagram.port == port) {
-          complete(true);
-        }
-      });
-
-      socket.send(_buildStunBindingRequest(), target, port);
-    } catch (_) {
-      if (!timedOut && !completer.isCompleted) {
+        bound.readEventsEnabled = true;
+        subscription = bound.listen(
+          (event) {
+            if (event != RawSocketEvent.read || completer.isCompleted) return;
+            final datagram = bound.receive();
+            if (datagram?.address == target && datagram?.port == port) {
+              complete(true);
+            }
+          },
+          onError: (Object _) => complete(false),
+          onDone: () => complete(false),
+        );
+        bound.send(_buildStunBindingRequest(), target, port);
+      } catch (_) {
         complete(false);
       }
     }
 
-    return completer.future;
+    unawaited(setup());
+    return completer.future.whenComplete(detach);
   }
 
-  Future<bool> _probeStreamSocket(Socket socket) async {
+  Future<bool> _probeStreamSocket(
+    Socket socket,
+    Duration timeout,
+    _TurnProbeCancellation cancellation,
+  ) {
     StreamSubscription<Uint8List>? subscription;
     final completer = Completer<bool>();
     Timer? timeoutTimer;
@@ -712,7 +713,11 @@ class TurnServersService implements ServerAvailabilityProvider {
       completer.complete(value);
     }
 
-    timeoutTimer = Timer(_probeTimeout, () => complete(false));
+    timeoutTimer = Timer(timeout, () => complete(false));
+    final detach = cancellation.listen(() => complete(false));
+    if (cancellation.isCancelled) {
+      return completer.future.whenComplete(detach);
+    }
 
     try {
       subscription = socket.listen(
@@ -726,12 +731,17 @@ class TurnServersService implements ServerAvailabilityProvider {
         cancelOnError: true,
       );
       socket.add(_buildStunBindingRequest());
-      await socket.flush();
+      unawaited(
+        socket.flush().then<void>(
+          (_) {},
+          onError: (Object _) => complete(false),
+        ),
+      );
     } catch (_) {
       complete(false);
     }
 
-    return completer.future;
+    return completer.future.whenComplete(detach);
   }
 
   List<int> _buildStunBindingRequest() {
@@ -748,5 +758,29 @@ class TurnServersService implements ServerAvailabilityProvider {
     AppFileLogger.log(
       '[turn_service] $phase count=${items.length} urls=${items.map((e) => e.url).join(',')}',
     );
+  }
+}
+
+/// Cancellation of one endpoint's alternative probes.
+class _TurnProbeCancellation {
+  final _listeners = <void Function()>{};
+  bool isCancelled = false;
+
+  void Function() listen(void Function() listener) {
+    if (isCancelled) {
+      listener();
+      return () {};
+    }
+    _listeners.add(listener);
+    return () => _listeners.remove(listener);
+  }
+
+  void cancel() {
+    if (isCancelled) return;
+    isCancelled = true;
+    for (final listener in _listeners.toList()) {
+      listener();
+    }
+    _listeners.clear();
   }
 }

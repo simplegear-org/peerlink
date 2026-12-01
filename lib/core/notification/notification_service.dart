@@ -5,19 +5,20 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_app_badger/flutter_app_badger.dart';
 
 import '../runtime/storage_service.dart';
+import '../../features/profile/application/peer_display_name_service.dart';
+import '../../features/profile/infrastructure/stored_peer_display_names.dart';
 
 class NotificationService {
   NotificationService._();
 
   static final NotificationService instance = NotificationService._();
-  // Temporary switch: keep only remote push notifications.
-  static const bool _localNotificationsEnabled = false;
   static const String _badgeCountStorageKey = 'peerlink.app.badge_count';
   static const MethodChannel _androidMessageNotifications = MethodChannel(
     'peerlink/android_message_notifications/methods',
@@ -31,20 +32,24 @@ class NotificationService {
   int _badgeCount = 0;
   bool? _isBadgeSupported;
   StorageService? _storage;
+  PeerDisplayNameService? _displayNames;
+  bool _suppressForegroundNotifications = true;
 
   void configureStorage(StorageService storage) {
     _storage = storage;
+    _displayNames = null;
+  }
+
+  void setHeadlessMessageDelivery(bool enabled) {
+    _suppressForegroundNotifications = !enabled;
   }
 
   Future<bool> init() async {
     if (_initialized) return _permissionGranted;
-    if (!_localNotificationsEnabled) {
-      _initialized = true;
-      _permissionGranted = false;
-      return _permissionGranted;
-    }
     _initialized = true;
-    _permissionGranted = false;
+    // Android checks POST_NOTIFICATIONS again at the native boundary. The
+    // permission prompt itself is owned by Firebase Messaging.
+    _permissionGranted = true;
     return _permissionGranted;
   }
 
@@ -150,7 +155,7 @@ class NotificationService {
       if (storage == null) {
         return;
       }
-      await storage.init();
+      await storage.initLightweight();
       await storage.getSettings().put(_badgeCountStorageKey, _badgeCount);
     } catch (_) {
       // Diagnostics disabled.
@@ -160,17 +165,23 @@ class NotificationService {
   Future<void> showMessageNotification({
     required String fromPeerId,
     required String message,
+    String? chatId,
+    String? messageId,
+    String? senderPeerId,
+    String? groupTitle,
     int? badgeCount,
+    bool suppressIfForeground = true,
   }) async {
     if (badgeCount != null) {
       _badgeCount = badgeCount < 0 ? 0 : badgeCount;
       await _syncBadgeState();
     }
-    if (!_localNotificationsEnabled) {
+    if (!Platform.isAndroid || message.trim().isEmpty) {
       return;
     }
     try {
-      if (_shouldSuppressForegroundNotification()) {
+      if ((suppressIfForeground && _suppressForegroundNotifications) &&
+          _shouldSuppressForegroundNotification()) {
         return;
       }
       if (!_initialized) {
@@ -180,18 +191,39 @@ class NotificationService {
       if (!_initialized || !_permissionGranted) {
         return;
       }
-    } catch (_) {
-      // Diagnostics disabled.
+      // Only the authenticated Chat inbound owner supplies groupTitle/senderPeerId.
+      // The canonical chatId owns dismissal; display labels are never keys.
+      final group = groupTitle != null && groupTitle.trim().isNotEmpty;
+      final title = group ? groupTitle.trim() : _senderLabel(fromPeerId);
+      final sender = senderPeerId?.trim() ?? '';
+      final body = group && sender.isNotEmpty
+          ? '${_senderLabel(sender)}: ${message.trim()}'
+          : message.trim();
+      await _androidMessageNotifications
+          .invokeMethod<void>('showMessageNotification', <String, String>{
+            'chatId': (chatId ?? fromPeerId).trim(),
+            'messageId': (messageId ?? '').trim(),
+            'title': title,
+            'body': body,
+          });
+    } on MissingPluginException {
+      // The native bridge exists only on Android.
     }
+  }
+
+  String _senderLabel(String peerId) {
+    final normalized = peerId.trim();
+    final storage = _storage;
+    if (normalized.isEmpty || storage == null) return normalized;
+    return (_displayNames ??= StoredPeerDisplayNames.create(
+      storage,
+    )).displayNameFor(normalized, compact: false);
   }
 
   Future<void> showIncomingCallNotification({
     required String fromPeerId,
     required bool isVideo,
   }) async {
-    if (!_localNotificationsEnabled) {
-      return;
-    }
     try {
       if (_shouldSuppressForegroundNotification()) {
         return;

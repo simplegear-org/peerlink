@@ -23,6 +23,7 @@ class RelayTransferStatus {
       'transfer.incoming.relay_fetching';
   static const String incomingRetrying = 'transfer.incoming.retrying';
   static const String incomingDownloading = 'transfer.incoming.downloading';
+  static const String incomingDeferred = 'transfer.incoming.deferred';
   static const String incomingDownloadComplete =
       'transfer.incoming.download_complete';
   static const String incomingDecrypting = 'transfer.incoming.decrypting';
@@ -38,6 +39,7 @@ class RelayTransferStatus {
   static const String relayNotConfigured = 'transfer.relay.not_configured';
   static const String relayUnavailable = 'transfer.relay.unavailable';
   static const String fileUnavailable = 'transfer.file_unavailable';
+  static const String relayExpired = 'transfer.relay.expired';
   static const String notGroupMember = 'transfer.group.not_member';
   static const String noParticipants = 'transfer.group.no_participants';
   static const String canceled = 'transfer.canceled';
@@ -68,6 +70,7 @@ class RelayTransferStatus {
       'Получение из relay' => incomingRelayFetching,
       'Повторная загрузка' => incomingRetrying,
       'Загрузка' => incomingDownloading,
+      'Отложено до открытия чата' => incomingDeferred,
       'Загрузка завершена' => incomingDownloadComplete,
       'Расшифровка' => incomingDecrypting,
       'Сохранение' => incomingSaving,
@@ -94,7 +97,8 @@ class RelayTransferStatus {
     final value = normalize(status);
     return value == outgoingQueued ||
         value == outgoingPreparing ||
-        value == outgoingWaiting;
+        value == outgoingWaiting ||
+        value == relayUnavailable;
   }
 
   static bool isCanceled(String? status) => normalize(status) == canceled;
@@ -109,6 +113,7 @@ class RelayTransferStatus {
       relayNotConfigured ||
       relayUnavailable ||
       fileUnavailable ||
+      relayExpired ||
       notGroupMember ||
       noParticipants => true,
       _ => false,

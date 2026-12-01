@@ -22,6 +22,17 @@ class _FakeStorageBox extends Fake implements SecureStorageBox {
 
 class _FakeNodeFacade extends Fake implements ChatRuntimeApi {
   ChatSendReceipt receipt = ChatSendReceipt.empty;
+  int sends = 0;
+  int discarded = 0;
+  @override
+  Future<void> discardPendingPayload({
+    required ChatPayloadTargetKind targetKind,
+    required String targetId,
+    required String messageId,
+  }) async {
+    discarded++;
+  }
+
   final List<String> groupPushMessageIds = <String>[];
 
   @override
@@ -45,6 +56,7 @@ class _FakeNodeFacade extends Fake implements ChatRuntimeApi {
     String? replyToTextPreview,
     String? replyToKind,
   }) async {
+    sends++;
     return receipt;
   }
 
@@ -59,6 +71,7 @@ class _FakeNodeFacade extends Fake implements ChatRuntimeApi {
     String? relayScopeKind,
     String? relayBlobId,
     String? relayMessageId,
+    int? keyVersion,
   }) async {
     groupPushMessageIds.add(messageId);
   }
@@ -119,40 +132,45 @@ void main() {
     );
   });
 
-  test(
-    'does not mark resumed group media sent when relay store is not confirmed',
-    () async {
-      await service.resumePending(
-        reason: 'test',
-        ensureChatLoaded: (_) async {},
-        findChat: (_) => chat,
-        updateFileProgress:
-            (
-              _,
-              _, {
-              required sentBytes,
-              required totalBytes,
-              required statusText,
-            }) async {},
-        replaceMessage: (_, _, transform) async {
-          message = transform(message);
-          chat.messages[0] = message;
-        },
-        clearProgressUpdate: (_, _) {},
-        setStatus: (_, _, {error}) {},
-        notifyMessageUpdated: (_) {},
-        logQueue: (_) {},
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+  for (final removed in [false, true]) {
+    test(
+      'unconfirmed resumed group media with local removal=$removed',
+      () async {
+        if (removed) chat.memberPeerIds = ['peer-a'];
+        await service.resumePending(
+          reason: 'test',
+          ensureChatLoaded: (_) async {},
+          findChat: (_) => chat,
+          updateFileProgress:
+              (
+                _,
+                _, {
+                required sentBytes,
+                required totalBytes,
+                required statusText,
+              }) async {},
+          replaceMessage: (_, _, transform) async {
+            message = transform(message);
+            chat.messages[0] = message;
+          },
+          clearProgressUpdate: (_, _) {},
+          setStatus: (_, _, {error}) {},
+          notifyMessageUpdated: (_) {},
+          logQueue: (_) {},
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
 
-      expect(message.status, MessageStatus.failed);
-      expect(
-        storage.get(ChatOutgoingRelayMediaResumeService.storageKey),
-        isNotEmpty,
-      );
-      expect(facade.groupPushMessageIds, isEmpty);
-    },
-  );
+        expect(message.status, MessageStatus.failed);
+        expect(
+          storage.get(ChatOutgoingRelayMediaResumeService.storageKey),
+          removed ? isEmpty : isNotEmpty,
+        );
+        expect(facade.sends, removed ? 0 : 1);
+        expect(facade.discarded, removed ? 1 : 0);
+        expect(facade.groupPushMessageIds, isEmpty);
+      },
+    );
+  }
 
   test('sends group push after confirmed resumed group media store', () async {
     facade.receipt = const ChatSendReceipt(

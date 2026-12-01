@@ -4,12 +4,10 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import 'bootstrap_servers_service.dart';
+import 'package:peerlink/core/runtime/server_endpoint_normalizer.dart';
 import 'push_servers_service.dart';
-import 'relay_servers_service.dart';
 import 'server_update.dart';
 import 'storage_service.dart';
-import 'turn_servers_service.dart';
 import '../turn/turn_server_config.dart';
 
 class ServerUpdateStorageMergeResult {
@@ -35,7 +33,7 @@ class ServerUpdateStorageMerger {
   const ServerUpdateStorageMerger();
 
   Future<ServerUpdateStorageMergeResult> merge({
-    required SecureStorageBox settings,
+    required ApplicationStateBox settings,
     required ServerUpdate update,
   }) async {
     final mergedBootstrap = _mergeBootstrapServers(
@@ -76,7 +74,8 @@ class ServerUpdateStorageMerger {
     }
     final current = (existing is List ? existing : const <dynamic>[])
         .map(
-          (item) => BootstrapServersService.normalizeEndpoint(item.toString()),
+          (item) =>
+              ServerEndpointNormalizer.normalizeBootstrap(item.toString()),
         )
         .where((item) => item.isNotEmpty)
         .toSet();
@@ -91,7 +90,7 @@ class ServerUpdateStorageMerger {
       return null;
     }
     final current = (existing is List ? existing : const <dynamic>[])
-        .map((item) => RelayServersService.normalizeEndpoint(item.toString()))
+        .map((item) => ServerEndpointNormalizer.normalizeRelay(item.toString()))
         .where((item) => item.isNotEmpty)
         .toSet();
     final next = <String>{...current, ...incoming}.toList(growable: false);
@@ -147,7 +146,7 @@ class ServerUpdateStorageMerger {
         final config = TurnServerConfig.fromJson(
           Map<String, dynamic>.from(item),
         );
-        final normalizedUrl = TurnServersService.normalizeTurnsEndpoint(
+        final normalizedUrl = ServerEndpointNormalizer.normalizeTurn(
           config.url,
         );
         if (normalizedUrl == null || normalizedUrl.isEmpty) {

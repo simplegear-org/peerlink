@@ -2,6 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>PeerLinkSimulatorStorageTest</key><string>$(PEERLINK_SIMULATOR_STORAGE_TEST)</string>
+	<key>PeerLinkSimulatorStorageConfiguration</key><string>$(CONFIGURATION)</string>
+	<key>PeerLinkSharedStorage</key>
+	<dict>
+		<key>appGroup</key><string>$(PEERLINK_SHARED_APP_GROUP)</string>
+		<key>keychainGroup</key><string>$(PEERLINK_SHARED_KEYCHAIN_GROUP)</string>
+	</dict>
+	<key>PeerLinkSharedFixtureMode</key><string>$(NSE_SHARED_STORAGE_FIXTURE)</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>

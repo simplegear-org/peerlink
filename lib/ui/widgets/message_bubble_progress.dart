@@ -23,6 +23,13 @@ class MessageFileProgress extends StatelessWidget {
     final percent = (value * 100).round();
     final strings = context.strings;
     final isError = RelayTransferStatus.isFailure(message.transferStatus);
+    if (RelayTransferStatus.normalize(message.transferStatus) ==
+        RelayTransferStatus.incomingDeferred) {
+      return Text(
+        strings.translateTransferStatus(RelayTransferStatus.incomingDeferred),
+        style: theme.textTheme.bodySmall?.copyWith(color: AppTheme.muted),
+      );
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

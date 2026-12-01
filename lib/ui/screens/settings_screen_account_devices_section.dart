@@ -164,12 +164,10 @@ class SettingsAccountDevicesSection extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             ...controller.incomingAccountPairingRequests.map((request) {
-              final displayName = request.payload.requesterDisplayName.trim();
-              final requesterName = displayName.isNotEmpty
-                  ? displayName
-                  : SettingsScreenFormatters.shortId(
-                      request.payload.requesterPeerId,
-                    );
+              final requesterName = controller.peerDisplayName(
+                request.payload.requesterPeerId,
+                profileNameHint: request.payload.requesterDisplayName,
+              );
               return Padding(
                 padding: const EdgeInsets.only(bottom: 8),
                 child: Container(

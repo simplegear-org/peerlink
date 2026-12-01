@@ -56,20 +56,6 @@ class ChatControllerMedia {
     for (var i = 0; i < stored.length; i++) {
       final message = stored[i];
 
-      if (_isStaleIncomingRelayRestore(message)) {
-        final updated = ChatMessageCopy.copy(
-          message,
-          transferredBytes: 0,
-          sendProgress: null,
-          transferStatus: _incomingRelayRetryStatus,
-        );
-        stored[i] = updated;
-        changedMessages[updated.id] = updated;
-        changed = true;
-        normalizedCount += 1;
-        continue;
-      }
-
       if (!message.incoming &&
           message.status == MessageStatus.failed &&
           RelayTransferStatus.isCanceled(message.transferStatus)) {
@@ -79,85 +65,70 @@ class ChatControllerMedia {
         changed = true;
         continue;
       }
+      if (message.kind != MessageKind.file) continue;
 
-      if (message.localFilePath != null && message.localFilePath!.isNotEmpty) {
-        final file = File(message.localFilePath!);
-        if (await file.exists()) {
-          if (!storage.isManagedMediaPath(message.localFilePath)) {
-            try {
-              final path = await storage.saveMediaFile(
-                peerId: peerId,
-                messageId: message.id,
-                fileName: message.fileName ?? message.text,
-                sourcePath: message.localFilePath!,
-              );
-              if (path.isNotEmpty && path != message.localFilePath) {
-                final updated = ChatMessageCopy.copy(
-                  message,
-                  localFilePath: path,
-                  thumbnailPath: null,
-                );
-                stored[i] = updated;
-                changedMessages[updated.id] = updated;
-                changed = true;
-                normalizedCount += 1;
-              }
-            } catch (_) {}
+      // Do not mutate message/retry metadata until every local candidate has
+      // completed. I/O or copy failure aborts loading and cannot trigger Relay.
+      String? path = message.localFilePath;
+      if (path?.isNotEmpty == true && await File(path!).exists()) {
+        if (!storage.isManagedMediaPath(path)) {
+          path = await storage.saveMediaFile(
+            peerId: peerId,
+            messageId: message.id,
+            fileName: message.fileName ?? message.text,
+            sourcePath: path,
+          );
+          if (path.isEmpty) {
+            throw FileSystemException('Local media migration failed');
           }
-          continue;
         }
-
-        final recoveredPath = await storage.recoverMediaFromLegacy(
+      } else {
+        path = await storage.recoverMediaFromLegacy(
           peerId: peerId,
           messageId: message.id,
           fileName: message.fileName ?? message.text,
           previousPath: message.localFilePath,
+          allowPickedImageRecovery: !message.incoming,
+          expectedSizeBytes: message.fileSizeBytes,
         );
-        if (recoveredPath != null && recoveredPath.isNotEmpty) {
+      }
+      if (path?.isNotEmpty == true) {
+        if (path != message.localFilePath ||
+            _isStaleIncomingRelayRestore(message)) {
           final updated = ChatMessageCopy.copy(
             message,
-            localFilePath: recoveredPath,
-            thumbnailPath: null,
+            localFilePath: path,
+            thumbnailPath: storage.mediaPaths.resolve(message.thumbnailPath),
+            transferredBytes: null,
+            sendProgress: null,
+            transferStatus: null,
           );
           stored[i] = updated;
           changedMessages[updated.id] = updated;
           changed = true;
           recoveredCount += 1;
-          continue;
         }
-
-        if (message.fileDataBase64?.isNotEmpty == true) {
-          continue;
-        }
-
-        final updated = ChatMessageCopy.copy(message, localFilePath: null);
-        stored[i] = updated;
-        changedMessages[updated.id] = updated;
-        changed = true;
-        normalizedCount += 1;
         continue;
       }
-
-      final recoveredPath = await storage.recoverMediaFromLegacy(
-        peerId: peerId,
-        messageId: message.id,
-        fileName: message.fileName ?? message.text,
-      );
-      if (recoveredPath != null && recoveredPath.isNotEmpty) {
+      if (message.fileDataBase64?.isNotEmpty == true) continue;
+      final hasRelay =
+          (message.transferId ?? '').startsWith('dirblob:') ||
+          (message.transferId ?? '').startsWith('grpblob:');
+      if (message.incoming &&
+          hasRelay &&
+          (message.localFilePath?.isNotEmpty == true ||
+              _isStaleIncomingRelayRestore(message))) {
         final updated = ChatMessageCopy.copy(
           message,
-          localFilePath: recoveredPath,
-          thumbnailPath: null,
+          localFilePath: null,
+          transferredBytes: 0,
+          sendProgress: null,
+          transferStatus: _incomingRelayRetryStatus,
         );
         stored[i] = updated;
         changedMessages[updated.id] = updated;
         changed = true;
-        recoveredCount += 1;
-        continue;
-      }
-
-      if (message.fileDataBase64?.isNotEmpty == true) {
-        continue;
+        normalizedCount += 1;
       }
     }
 

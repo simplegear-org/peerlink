@@ -177,12 +177,21 @@ class ChatCleanupCoordinator {
         ? List<Message>.from(loadedChat!.messages)
         : await _chatRepository.readStoredMessages(peerId);
 
-    for (final message in storedMessages) {
-      await _storage.deleteMediaFile(message.localFilePath);
-    }
-    await _storage.deletePeerMediaDirectory(peerId);
     await _storage.deleteChatMessages(peerId);
     await _chatSummaryStore.delete(peerId);
+    for (final message in storedMessages) {
+      await _storage.deleteMediaFile(
+        message.localFilePath,
+        peerId: peerId,
+        messageId: message.id,
+      );
+      await _storage.deleteMediaFile(
+        message.thumbnailPath,
+        peerId: peerId,
+        messageId: message.id,
+      );
+    }
+    await _storage.deletePeerMediaDirectory(peerId);
     if (!isGroupChat) {
       await _groupKeyService.deleteGroupKeys(peerId);
     }

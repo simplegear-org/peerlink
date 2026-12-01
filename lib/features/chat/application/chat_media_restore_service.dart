@@ -5,13 +5,28 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import 'package:peerlink/core/security/group_message_crypto_service.dart';
 import 'dart:typed_data';
 
 import 'package:peerlink/core/relay/relay_models.dart';
 import 'package:peerlink/core/runtime/app_file_logger.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
+import 'package:peerlink/features/chat/domain/relay_media_retention_policy.dart';
+import 'package:peerlink/core/relay/relay_transfer_status.dart';
 import 'package:peerlink/features/chat/application/chat_controller_parts.dart';
+import 'package:peerlink/features/chat/application/incoming_media_prefetch_policy.dart';
 import 'package:peerlink/core/relay/relay_media_transfer_service.dart';
+import 'package:peerlink/core/relay/media_receive_diagnostics.dart';
+
+typedef RestoreRecoverLocalMedia =
+    Future<String?> Function({
+      required String peerId,
+      required String messageId,
+      required String fileName,
+      String? previousPath,
+      bool allowPickedImageRecovery,
+      int? expectedSizeBytes,
+    });
 
 typedef RestoreFindMessage =
     Future<Message?> Function(String peerId, String messageId);
@@ -44,7 +59,9 @@ typedef RestoreGroupOrDirect = Future<String?> Function();
 class ChatMediaRestoreService {
   final RelayMediaTransferService relayMediaTransfer;
   final RelayMediaRetryCoordinator relayMediaRetry;
+  final RestoreRecoverLocalMedia? recoverLocalMedia;
   final RestoreFindMessage findMessage;
+  final Future<bool> Function(String, int)? hasGroupBlobKey;
   final RestoreReplaceMessage replaceMessage;
   final RestoreUpdateProgress updateFileProgress;
   final RestoreSaveMediaBytes saveMediaBytes;
@@ -53,6 +70,9 @@ class ChatMediaRestoreService {
   final void Function(String peerId) notifyMessageUpdated;
   final String Function(String peerId, String messageId) mediaKeyFor;
   final bool Function() isMessageUpdatesClosed;
+  final IncomingMediaPrefetchPolicy prefetchPolicy;
+  final RelayMediaRetentionPolicy retentionPolicy;
+  final DateTime Function() _clock;
 
   final Map<String, Future<String?>> _activeRestores =
       <String, Future<String?>>{};
@@ -61,6 +81,8 @@ class ChatMediaRestoreService {
     required this.relayMediaTransfer,
     required this.relayMediaRetry,
     required this.findMessage,
+    this.hasGroupBlobKey,
+    this.recoverLocalMedia,
     required this.replaceMessage,
     required this.updateFileProgress,
     required this.saveMediaBytes,
@@ -69,7 +91,10 @@ class ChatMediaRestoreService {
     required this.notifyMessageUpdated,
     required this.mediaKeyFor,
     required this.isMessageUpdatesClosed,
-  });
+    this.prefetchPolicy = const IncomingMediaPrefetchPolicy(),
+    this.retentionPolicy = const RelayMediaRetentionPolicy(),
+    DateTime Function()? clock,
+  }) : _clock = clock ?? DateTime.now;
 
   void dispose() => _activeRestores.clear();
 
@@ -78,11 +103,9 @@ class ChatMediaRestoreService {
       return false;
     }
     final key = mediaKeyFor(message.peerId, message.id);
-    if (_activeRestores.containsKey(key)) {
-      return true;
-    }
-    final status = (message.transferStatus ?? '').trim();
-    return isIncomingRelayMediaBusyStatus(status);
+    // Persisted progress can survive a process restart. Only this owner's
+    // live future may block a tap; manual restore reuses that same future.
+    return _activeRestores.containsKey(key);
   }
 
   bool isIncomingRelayMediaRestoreFailed(Message message) {
@@ -99,6 +122,7 @@ class ChatMediaRestoreService {
       return false;
     }
     final status = (message.transferStatus ?? '').trim();
+    if (MissingGroupBlobKey.versionForStatus(status) != null) return true;
     if (isIncomingRelayMediaBusyStatus(status) ||
         status == RelayMediaTransferService.incomingErrorStatus ||
         status == RelayMediaTransferService.incomingRelayUnavailableStatus) {
@@ -168,21 +192,103 @@ class ChatMediaRestoreService {
 
     relayMediaRetry.cancelTimerForKey(key);
     late final Future<String?> restoreFuture;
-    restoreFuture = (isGroup ? restoreGroup() : restoreDirect())
-        .catchError((Object error, StackTrace stackTrace) {
-          AppFileLogger.log(
-            '[chat_media] restore relay single-flight swallowed '
-            'peer=${message.peerId} messageId=${message.id} error=$error',
-          );
-          return null;
-        })
-        .whenComplete(() {
-          if (identical(_activeRestores[key], restoreFuture)) {
-            _activeRestores.remove(key);
-          }
-        });
+    restoreFuture =
+        Future<String?>.sync(() async {
+              // Manual outgoing taps also enter this API, including legacy messages
+              // without a valid blob route. Exhaust local recovery before route parsing.
+              final current = recoverLocalMedia == null
+                  ? message
+                  : await traceMediaReceive(
+                          MediaReceiveStage.localRead,
+                          () => findMessage(message.peerId, message.id),
+                        ) ??
+                        message;
+              final local = await traceMediaReceive(
+                MediaReceiveStage.localRead,
+                () => _recoverLocalMessage(current),
+              );
+              if (local != null) return local;
+              if (_hasExpired(current)) {
+                await _markRelayExpired(current);
+                return null;
+              }
+              final version = MissingGroupBlobKey.versionForStatus(
+                current.transferStatus,
+              );
+              if (isGroup &&
+                  version != null &&
+                  await hasGroupBlobKey?.call(current.peerId, version) ==
+                      false) {
+                return null;
+              }
+              return isGroup ? restoreGroup() : restoreDirect();
+            })
+            .catchError((Object error, StackTrace stackTrace) {
+              AppFileLogger.log(
+                '[chat_media] restore relay single-flight swallowed '
+                'peer=${message.peerId} messageId=${message.id} error=$error',
+              );
+              return null;
+            })
+            .whenComplete(() {
+              if (identical(_activeRestores[key], restoreFuture)) {
+                _activeRestores.remove(key);
+              }
+            });
     _activeRestores[key] = restoreFuture;
     return restoreFuture;
+  }
+
+  Future<String?> _recoverLocalMessage(Message message) async {
+    final recover = recoverLocalMedia;
+    if (recover == null || message.kind != MessageKind.file) return null;
+    final local = await recover(
+      peerId: message.peerId,
+      messageId: message.id,
+      fileName: message.fileName ?? message.text,
+      previousPath: message.localFilePath,
+      allowPickedImageRecovery: !message.incoming,
+      expectedSizeBytes: message.fileSizeBytes,
+    );
+    if (local == null || local.isEmpty) return null;
+    if (local != message.localFilePath || message.transferStatus != null) {
+      await replaceMessage(
+        message.peerId,
+        message.id,
+        (current) => ChatMessageCopy.copy(
+          current,
+          localFilePath: local,
+          transferredBytes: null,
+          sendProgress: null,
+          transferStatus: null,
+        ),
+      );
+      notifyMessageUpdated(message.peerId);
+    }
+    await relayMediaRetry.clear(message.peerId, message.id);
+    clearProgressUpdate(message.peerId, message.id);
+    return local;
+  }
+
+  bool _hasExpired(Message message) =>
+      retentionPolicy.hasExpired(message, now: _clock());
+
+  Future<void> _markRelayExpired(Message message) async {
+    if (message.transferStatus != RelayTransferStatus.relayExpired) {
+      await replaceMessage(
+        message.peerId,
+        message.id,
+        (current) => ChatMessageCopy.copy(
+          current,
+          transferredBytes: null,
+          sendProgress: null,
+          transferStatus: RelayTransferStatus.relayExpired,
+        ),
+      );
+    }
+    await relayMediaRetry.clear(message.peerId, message.id);
+    clearProgressUpdate(message.peerId, message.id);
+    if (!isMessageUpdatesClosed()) notifyMessageUpdated(message.peerId);
   }
 
   void restoreMediaInBackground(
@@ -196,6 +302,27 @@ class ChatMediaRestoreService {
         return;
       }
     } else if (!_shouldAutoRestoreIncomingMedia(message)) {
+      return;
+    }
+    if (_hasExpired(message)) {
+      // Keep local recovery available, bypass both prefetch/defer and network.
+      // The single-flight wrapper handles and logs errors before completing.
+      unawaited(
+        restoreIncomingRelayMediaOnce(
+          message,
+          isGroup: isGroup,
+          restoreGroup: () async => null,
+          restoreDirect: () async => null,
+        ),
+      );
+      return;
+    }
+    if (!force && !prefetchPolicy.allows(message)) {
+      AppFileLogger.log(
+        '[relay_media] receive decision=deferred',
+        diagnostic: true,
+      );
+      unawaited(_deferLargeMedia(message));
       return;
     }
     final key = mediaKeyFor(message.peerId, message.id);
@@ -212,6 +339,31 @@ class ChatMediaRestoreService {
       AppFileLogger.log(
         '[chat_media] background restore failed peer=${message.peerId} '
         'messageId=${message.id} group=$isGroup error=$error',
+      );
+    }
+  }
+
+  Future<void> _deferLargeMedia(Message message) async {
+    final peerId = message.peerId;
+    final messageId = message.id;
+    try {
+      await relayMediaRetry.defer(peerId: peerId, messageId: messageId);
+      await replaceMessage(
+        peerId,
+        messageId,
+        (current) => ChatMessageCopy.copy(
+          current,
+          sendProgress: null,
+          transferStatus: RelayMediaTransferService.incomingDeferredStatus,
+        ),
+      );
+      if (!isMessageUpdatesClosed()) {
+        notifyMessageUpdated(peerId);
+      }
+    } catch (error) {
+      AppFileLogger.log(
+        '[chat_media] defer failed peer=$peerId messageId=$messageId '
+        'error=$error',
       );
     }
   }
@@ -251,6 +403,23 @@ class ChatMediaRestoreService {
     String? transformStatus,
     String? transferId,
   }) async {
+    // Outside download error classification: local recovery/persistence errors
+    // are terminal and never become an availability retry.
+    final current = await traceMediaReceive(
+      MediaReceiveStage.localRead,
+      () => findMessage(peerId, messageId),
+    );
+    if (current != null) {
+      final local = await traceMediaReceive(
+        MediaReceiveStage.localRead,
+        () => _recoverLocalMessage(current),
+      );
+      if (local != null) return local;
+      if (_hasExpired(current)) {
+        await _markRelayExpired(current);
+        return null;
+      }
+    }
     try {
       final result = await relayMediaTransfer.restoreIncomingMedia(
         peerId: peerId,
@@ -311,6 +480,20 @@ class ChatMediaRestoreService {
             'messageId=$messageId blobId=$blobId',
           );
         }
+        final missingKey = result.error;
+        if (missingKey is MissingGroupBlobKey) {
+          await replaceMessage(
+            peerId,
+            messageId,
+            (current) => ChatMessageCopy.copy(
+              current,
+              transferStatus: missingKey.transferStatus,
+            ),
+          );
+          clearProgressUpdate(peerId, messageId);
+          notifyMessageUpdated(peerId);
+          return null;
+        }
         await _markIncomingRelayRestoreFailed(
           peerId: peerId,
           messageId: messageId,
@@ -342,7 +525,10 @@ class ChatMediaRestoreService {
         '[chat_media] message-find-start peerId=$peerId '
         'messageId=$messageId blobId=$blobId localFilePath=$path',
       );
-      final currentMessage = await findMessage(peerId, messageId);
+      final currentMessage = await traceMediaReceive(
+        MediaReceiveStage.messageUpdate,
+        () => findMessage(peerId, messageId),
+      );
       if (currentMessage == null) {
         AppFileLogger.log(
           '[chat_media] message-find-failed peerId=$peerId '
@@ -369,16 +555,19 @@ class ChatMediaRestoreService {
         '[chat_media] message-replace-start peerId=$peerId '
         'messageId=$messageId blobId=$blobId localFilePath=$path',
       );
-      await replaceMessage(
-        peerId,
-        messageId,
-        (current) => ChatMessageCopy.copy(
-          current,
-          localFilePath: path,
-          fileDataBase64: null,
-          transferredBytes: null,
-          sendProgress: null,
-          transferStatus: null,
+      await traceMediaReceive(
+        MediaReceiveStage.messageUpdate,
+        () => replaceMessage(
+          peerId,
+          messageId,
+          (current) => ChatMessageCopy.copy(
+            current,
+            localFilePath: path,
+            fileDataBase64: null,
+            transferredBytes: null,
+            sendProgress: null,
+            transferStatus: null,
+          ),
         ),
       );
       AppFileLogger.log(
@@ -659,8 +848,8 @@ class ChatMediaRestoreService {
   }
 
   bool _isIncomingRelayFailureStatus(String status) {
-    return status ==
-            RelayMediaTransferService.incomingRelayNotConfiguredStatus ||
+    return status == RelayTransferStatus.relayExpired ||
+        status == RelayMediaTransferService.incomingRelayNotConfiguredStatus ||
         status == RelayMediaTransferService.incomingErrorStatus ||
         status == RelayMediaTransferService.incomingDecryptErrorStatus ||
         status == RelayMediaTransferService.incomingSaveErrorStatus ||

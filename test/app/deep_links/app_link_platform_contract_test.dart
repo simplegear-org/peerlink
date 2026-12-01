@@ -12,6 +12,18 @@ void main() {
     );
 
     expect(manifest, contains('android:autoVerify="true"'));
+    expect(manifest, contains('android:launchMode="singleTask"'));
+    for (final renderer in [
+      'PeerlinkCallNotificationRenderer.java',
+      'PeerlinkMessageNotificationsPlugin.java',
+    ]) {
+      expect(
+        source(
+          'plugins/peerlink_message_notifications/android/src/main/java/org/simplegear/peerlink_message_notifications/$renderer',
+        ),
+        contains('Intent.FLAG_ACTIVITY_CLEAR_TOP'),
+      );
+    }
     expect(manifest, contains('android:host="simplegear.org"'));
     expect(manifest, contains('android:pathPrefix="/i"'));
     expect(manifest, contains('android:scheme="peerlink" android:host="call"'));

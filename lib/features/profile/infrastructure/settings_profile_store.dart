@@ -16,7 +16,7 @@ class SettingsProfileStore implements ProfileStore {
   static const String legacyInviteUsernameKey =
       'peerlink.profile.invite_username.v1';
 
-  final SecureStorageBox _settings;
+  final ApplicationStateBox _settings;
   late Profile _profile;
   late final Future<void> migration;
 

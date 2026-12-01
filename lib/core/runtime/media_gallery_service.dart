@@ -13,11 +13,11 @@ class MediaGalleryService {
 
   const MediaGalleryService();
 
-  Future<void> saveMediaIfMissing({
+  Future<void> saveMedia({
     required String filePath,
     required String fileName,
   }) async {
-    await _channel.invokeMethod<void>('saveMediaIfMissing', {
+    await _channel.invokeMethod<void>('saveMedia', {
       'filePath': filePath,
       'fileName': fileName,
     });

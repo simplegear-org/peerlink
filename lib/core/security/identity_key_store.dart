@@ -4,7 +4,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import '../runtime/secure_storage_wrapper.dart';
+import 'secret_store.dart';
 
 /// Абстракция хранилища ключей identity.
 abstract class IdentityKeyStore {
@@ -18,18 +18,22 @@ abstract class IdentityKeyStore {
   Future<void> delete(String key);
 }
 
-/// Реализация хранилища ключей через общий storage wrapper с fallback.
+/// Platform-only secret storage. A platform error is never treated as absence.
 class SecureIdentityKeyStore implements IdentityKeyStore {
-  const SecureIdentityKeyStore();
+  const SecureIdentityKeyStore({
+    SecretStore secrets = const PlatformSecretStore(),
+  }) : _secrets = secrets;
+
+  final SecretStore _secrets;
 
   @override
-  Future<String?> read(String key) => SecureStorageWrapper.read(key);
+  Future<String?> read(String key) => _secrets.read(key);
 
   @override
   Future<void> write(String key, String value) {
-    return SecureStorageWrapper.write(key, value);
+    return _secrets.write(key, value);
   }
 
   @override
-  Future<void> delete(String key) => SecureStorageWrapper.delete(key);
+  Future<void> delete(String key) => _secrets.delete(key);
 }

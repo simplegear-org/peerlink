@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'package:flutter/material.dart';
+import 'dart:async';
 
 import '../localization/app_strings.dart';
 import '../state/settings_controller.dart';
@@ -25,6 +26,24 @@ class BlockedUsersScreen extends StatefulWidget {
 }
 
 class _BlockedUsersScreenState extends State<BlockedUsersScreen> {
+  StreamSubscription<String>? _nameSubscription;
+  @override
+  void initState() {
+    super.initState();
+    _nameSubscription = widget.controller.nameUpdatesStream.listen((peerId) {
+      if (mounted &&
+          widget.controller.blockedPeers.any((peer) => peer.peerId == peerId)) {
+        setState(() {});
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _nameSubscription?.cancel();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final strings = context.strings;

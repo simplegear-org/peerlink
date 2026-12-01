@@ -1,4 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'dart:convert';
+import 'package:peerlink/core/runtime/structured_diagnostic.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:peerlink/core/calls/call_media_stream_controller.dart';
 import 'package:peerlink/core/calls/call_peer_event_controller.dart';
@@ -186,6 +188,7 @@ class _FakeMediaStreamTrack extends MediaStreamTrack {
 }
 
 CallPeerEventController _buildController({
+  DiagnosticContext? diagnosticContext,
   required _FakeSignalingService signaling,
   required _FakeMediaStreamController mediaStreamController,
   required RTCPeerConnection peer,
@@ -205,6 +208,7 @@ CallPeerEventController _buildController({
   required void Function(String error) armIceFailureState,
 }) {
   return CallPeerEventController(
+    diagnosticContext: diagnosticContext,
     signaling: signaling,
     turnAllocator: null,
     mediaStreamController: mediaStreamController,
@@ -234,6 +238,62 @@ CallPeerEventController _buildController({
 
 void main() {
   group('CallPeerEventController', () {
+    test(
+      'ICE faults preserve call correlation without candidate or credentials',
+      () {
+        final lines = <String>[];
+        final logger = DiagnosticLogger(
+          console: (_) {},
+          file: lines.add,
+          enabled: (_) => true,
+        );
+        final context = logger.context();
+        final peer = _DummyPeerConnection();
+        final controller = _buildController(
+          diagnosticContext: context,
+          signaling: _FakeSignalingService(),
+          mediaStreamController: _FakeMediaStreamController(),
+          peer: peer,
+          setIceConnected: (_) {},
+          setRemoteTrackSeen: (_) {},
+          setRemoteAudioTrackSeen: (_) {},
+          setRemoteVideoTrackSeen: (_) {},
+          setLastSignalingStateLabel: (_) {},
+          onRemoteVideoTrackChanged: (_) {},
+          notifyConnected: () {},
+          ensureAudioStatsPolling: () {},
+          armMediaFlowFallback: () {},
+          beginIceRecoveryFlowWatch: () {},
+          armPostIceRecoveryFlowWatch: () {},
+          cancelIceRecoveryTimers: () {},
+          armIceDisconnectedTimer: () {},
+          armIceFailureState: (_) {},
+        );
+        controller.bind(peer);
+        for (final state in [
+          RTCIceConnectionState.RTCIceConnectionStateChecking,
+          RTCIceConnectionState.RTCIceConnectionStateFailed,
+          RTCIceConnectionState.RTCIceConnectionStateDisconnected,
+          RTCIceConnectionState.RTCIceConnectionStateConnected,
+        ]) {
+          peer.onIceConnectionState!(state);
+        }
+        final records = lines.map((line) => jsonDecode(line) as Map).toList();
+        expect(records.map((r) => r['event_code']), [
+          'CALL_ICE_CHECKING',
+          'CALL_FAILED',
+          'CALL_RECOVERY',
+          'CALL_ICE_CONNECTED',
+        ]);
+        expect(records[1]['reason_code'], 'ice_connection_failed');
+        expect(records[1]['retryable'], true);
+        expect(records.map((r) => r['operation_id']).toSet(), {
+          context.operationId,
+        });
+        expect(lines.join(), isNot(contains('peer-b')));
+        expect(lines.join(), isNot(contains('call-1')));
+      },
+    );
     test('sends local ICE candidate with call context', () async {
       final peer = _DummyPeerConnection();
       final signaling = _FakeSignalingService();

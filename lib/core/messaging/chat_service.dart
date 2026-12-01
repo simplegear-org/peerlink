@@ -10,6 +10,8 @@ import 'package:peerlink/core/runtime/app_file_logger.dart';
 import 'dart:typed_data';
 
 import 'reliable_messaging_service.dart';
+import 'reliable_envelope_retention.dart';
+import 'reliable_operation_id.dart';
 import '../relay/relay_models.dart';
 import '../runtime/file_read_isolate.dart';
 import '../runtime/network_event_bus.dart';
@@ -37,6 +39,7 @@ class ChatMessage {
   final String id;
   final String peerId;
   final String? senderPeerId;
+  final int sentAtMs;
   final String text;
   final String kind;
   final String? fileName;
@@ -57,6 +60,7 @@ class ChatMessage {
     required this.id,
     required this.peerId,
     this.senderPeerId,
+    int? sentAtMs,
     required this.text,
     this.kind = 'text',
     this.fileName,
@@ -72,12 +76,15 @@ class ChatMessage {
     this.chunkIndex,
     this.totalChunks,
     this.chunkDataBase64,
-  });
+  }) : sentAtMs = sentAtMs ?? DateTime.now().millisecondsSinceEpoch;
+
+  DateTime get sentAt => DateTime.fromMillisecondsSinceEpoch(sentAtMs);
 
   Map<String, dynamic> toJson() => {
     'id': id,
     'peerId': peerId,
     'senderPeerId': senderPeerId,
+    'sentAtMs': sentAtMs,
     'text': text,
     'kind': kind,
     'fileName': fileName,
@@ -100,6 +107,7 @@ class ChatMessage {
       id: json['id'] as String,
       peerId: json['peerId'] as String,
       senderPeerId: json['senderPeerId'] as String?,
+      sentAtMs: _parseSentAtMs(json['sentAtMs']),
       text: json['text'] as String,
       kind: json['kind'] as String? ?? 'text',
       fileName: json['fileName'] as String?,
@@ -117,13 +125,61 @@ class ChatMessage {
       chunkDataBase64: json['chunkDataBase64'] as String?,
     );
   }
+
+  factory ChatMessage.fromReliableEnvelope(ReliableMessageEnvelope envelope) {
+    final payload = envelope.payload;
+    final id = payload['id'];
+    final text = payload['text'];
+    if (id is! String || text is! String) {
+      throw const FormatException('Invalid chat payload fields');
+    }
+    return ChatMessage(
+      id: id,
+      peerId: resolveIncomingChatTargetPeerId(
+        sourcePeerId: envelope.fromPeerId,
+        groupId: envelope.groupId,
+      ),
+      senderPeerId: envelope.fromPeerId,
+      sentAtMs:
+          ChatMessage._parseSentAtMs(payload['sentAtMs']) ??
+          envelope.timestampMs,
+      text: text,
+      kind: payload['kind'] as String? ?? 'text',
+      fileName: payload['fileName'] as String?,
+      mimeType: payload['mimeType'] as String?,
+      fileDataBase64: payload['fileDataBase64'] as String?,
+      transferId: payload['transferId'] as String?,
+      totalBytes: payload['totalBytes'] as int?,
+      replyToMessageId: payload['replyToMessageId'] as String?,
+      replyToSenderPeerId: payload['replyToSenderPeerId'] as String?,
+      replyToSenderLabel: payload['replyToSenderLabel'] as String?,
+      replyToTextPreview: payload['replyToTextPreview'] as String?,
+      replyToKind: payload['replyToKind'] as String?,
+      chunkIndex: payload['chunkIndex'] as int?,
+      totalChunks: payload['totalChunks'] as int?,
+      chunkDataBase64: payload['chunkDataBase64'] as String?,
+    );
+  }
+
+  static int? _parseSentAtMs(Object? value) {
+    final timestamp = value is int ? value : int.tryParse('$value');
+    if (timestamp == null || timestamp < 0 || timestamp > 253402300799999) {
+      return null;
+    }
+    return timestamp;
+  }
 }
 
 class ChatSendReceipt {
   final bool sent;
   final List<String> relayServers;
+  final RelayWriteReceipt? relayWriteReceipt;
 
-  const ChatSendReceipt({required this.sent, required this.relayServers});
+  const ChatSendReceipt({
+    required this.sent,
+    required this.relayServers,
+    this.relayWriteReceipt,
+  });
 
   static const empty = ChatSendReceipt(sent: false, relayServers: <String>[]);
 }
@@ -131,6 +187,17 @@ class ChatSendReceipt {
 enum ChatPayloadTargetKind { direct, group }
 
 class ChatService {
+  Future<List<Map<String, dynamic>>> issueGroupAdminDelegations({
+    required String groupId,
+    required String ownerPeerId,
+    required List<String> adminPeerIds,
+    required int delegationVersion,
+  }) => _messaging.issueGroupAdminDelegations(
+    groupId: groupId,
+    ownerPeerId: ownerPeerId,
+    adminPeerIds: adminPeerIds,
+    delegationVersion: delegationVersion,
+  );
   final ReliableMessagingService _messaging;
   final NetworkEventBus _eventBus;
   final PeerRelayDirectory? _peerRelayDirectory;
@@ -188,7 +255,11 @@ class ChatService {
     final targetLabel = targetKind == ChatPayloadTargetKind.group
         ? 'group'
         : 'peer';
-    _log('send target=$targetLabel:$targetId kind=$kind length=${text.length}');
+    if (!isGroupKeyDeliveryControl(kind)) {
+      _log(
+        'send target=$targetLabel:$targetId kind=$kind length=${text.length}',
+      );
+    }
     final message = ChatMessage(
       id: messageId ?? DateTime.now().microsecondsSinceEpoch.toString(),
       peerId: targetId,
@@ -237,9 +308,20 @@ class ChatService {
       return ChatSendReceipt(
         sent: receipt.sent,
         relayServers: receipt.relayServers,
+        relayWriteReceipt: receipt.relayWriteReceipt,
       );
-    } catch (_) {
-      // Ошибка отправки уже попала в outbox; статус обновим через onSendStatus.
+    } on RelayGroupMembershipRejected {
+      rethrow;
+    } catch (error) {
+      // A quorum failure happens after the pending operation was committed.
+      // Key recovery must see failures preparing or persisting the control.
+      if ((kind == 'groupKey' ||
+              kind == 'groupKeyAck' ||
+              kind == 'groupKeyRequest' ||
+              kind == 'groupMembers') &&
+          error is! RelayWriteException) {
+        rethrow;
+      }
       return ChatSendReceipt.empty;
     }
   }
@@ -275,18 +357,30 @@ class ChatService {
     required String text,
     bool forcePlain = false,
   }) async {
-    _log(
-      'send target=peer:$peerId kind=$kind text=${text.length} control=true',
-    );
+    if (!isGroupKeyDeliveryControl(kind)) {
+      _log(
+        'send target=peer:$peerId kind=$kind text=${text.length} control=true',
+      );
+    }
     try {
       await sendPayload(
         peerId,
         text: text,
         kind: kind,
+        messageId: ReliableOperationId.keyControlMessage(
+          kind: kind,
+          text: text,
+        ),
         forcePlain: forcePlain,
         emitStatusEvent: false,
       );
     } catch (_) {
+      if (kind == 'groupKey' ||
+          kind == 'groupKeyAck' ||
+          kind == 'groupKeyRequest' ||
+          kind == 'groupMembers') {
+        rethrow;
+      }
       // ignore control send failure; no preview update needed
     }
   }
@@ -295,11 +389,23 @@ class ChatService {
     required String groupId,
     required String ownerPeerId,
     required List<String> memberPeerIds,
+    int? delegationVersion,
+    List<String> adminPeerIds = const <String>[],
+    String? memberAction,
+    List<String> changedPeerIds = const <String>[],
+    Map<String, dynamic>? adminDelegation,
+    bool requireConfirmation = false,
   }) {
     return _messaging.updateGroupMembers(
       groupId: groupId,
       ownerPeerId: ownerPeerId,
       memberPeerIds: memberPeerIds,
+      delegationVersion: delegationVersion,
+      adminPeerIds: adminPeerIds,
+      memberAction: memberAction,
+      changedPeerIds: changedPeerIds,
+      adminDelegation: adminDelegation,
+      requireConfirmation: requireConfirmation,
     );
   }
 
@@ -464,10 +570,6 @@ class ChatService {
     final payload = envelope.payload;
     final sourcePeerId = envelope.fromPeerId;
     final groupId = envelope.groupId?.trim();
-    final targetPeerId = resolveIncomingChatTargetPeerId(
-      sourcePeerId: sourcePeerId,
-      groupId: groupId,
-    );
     final id = payload['id'];
     final text = payload['text'];
     _log(
@@ -492,26 +594,7 @@ class ChatService {
       );
     }
 
-    final message = ChatMessage(
-      id: id,
-      peerId: targetPeerId,
-      senderPeerId: sourcePeerId,
-      text: text,
-      kind: payload['kind'] as String? ?? 'text',
-      fileName: payload['fileName'] as String?,
-      mimeType: payload['mimeType'] as String?,
-      fileDataBase64: payload['fileDataBase64'] as String?,
-      transferId: payload['transferId'] as String?,
-      totalBytes: payload['totalBytes'] as int?,
-      replyToMessageId: payload['replyToMessageId'] as String?,
-      replyToSenderPeerId: payload['replyToSenderPeerId'] as String?,
-      replyToSenderLabel: payload['replyToSenderLabel'] as String?,
-      replyToTextPreview: payload['replyToTextPreview'] as String?,
-      replyToKind: payload['replyToKind'] as String?,
-      chunkIndex: payload['chunkIndex'] as int?,
-      totalChunks: payload['totalChunks'] as int?,
-      chunkDataBase64: payload['chunkDataBase64'] as String?,
-    );
+    final message = ChatMessage.fromReliableEnvelope(envelope);
 
     final controlHandler = _controlHandler;
     if (controlHandler != null) {

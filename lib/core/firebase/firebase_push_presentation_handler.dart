@@ -12,10 +12,12 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../messaging/inbound_execution.dart';
 import '../notification/notification_service.dart';
 import '../runtime/app_file_logger.dart';
 import '../runtime/peer_access_control_service.dart';
 import '../runtime/storage_service.dart';
+import '../runtime/structured_diagnostic.dart';
 import 'firebase_push_callback_registry.dart';
 import 'firebase_push_payload.dart';
 import 'firebase_push_payload_processor.dart';
@@ -25,11 +27,13 @@ class FirebasePushPresentationHandler {
   FirebasePushPresentationHandler({
     required FirebasePushPayloadProcessor payloadProcessor,
     required StorageService storage,
+    Future<bool> Function(Map<String, dynamic> data)? selfCheckConsumer,
   }) : _payloadProcessor = payloadProcessor,
        _accessControl = PeerAccessControlService.forStorage(storage),
        _serversMergeOrchestrator = FirebasePushServersMergeOrchestrator(
          settings: storage.getSettings(),
-       ) {
+       ),
+       _selfCheckConsumer = selfCheckConsumer {
     _configureIosPushPayloadCallbacks();
   }
 
@@ -37,6 +41,8 @@ class FirebasePushPresentationHandler {
     'peerlink/push_payload/methods',
   );
   static FirebasePushPresentationHandler? _iosPushPayloadHandler;
+  static const _runnerDeadlineKey = 'peerlink_runner_deadline_ms';
+  static const _runnerWakeTokenKey = 'peerlink_runner_wake_token';
   static const int _recentPushPayloadLimit = 64;
   static const Duration _recentPushPayloadTtl = Duration(minutes: 2);
   static final Map<String, DateTime> _recentPushPayloadKeys =
@@ -45,10 +51,47 @@ class FirebasePushPresentationHandler {
   final FirebasePushPayloadProcessor _payloadProcessor;
   final PeerAccessControlService _accessControl;
   final FirebasePushServersMergeOrchestrator _serversMergeOrchestrator;
+  final Future<bool> Function(Map<String, dynamic> data)? _selfCheckConsumer;
+  final _iosWakes = <String, InboundCancellation>{};
 
   void _configureIosPushPayloadCallbacks() {
     _iosPushPayloadHandler = this;
     _iosPushPayloadMethodChannel.setMethodCallHandler((call) async {
+      if (call.method == 'backgroundPushPayloadAvailable') {
+        final handler = _iosPushPayloadHandler;
+        final arguments = call.arguments;
+        if (handler == null) {
+          throw MissingPluginException('Runner wake unavailable');
+        }
+        if (arguments is String) {
+          await handler.handlePendingIosBackgroundPush(payloadJson: arguments);
+          return;
+        }
+        if (arguments is! Map ||
+            arguments['token'] is! String ||
+            arguments['deadlineMs'] is! int ||
+            arguments['payload'] is! String) {
+          throw const FormatException('Invalid Runner wake');
+        }
+        final token = arguments['token'] as String;
+        await handler._withIosWake(
+          token,
+          (cancellation) => handler.handlePendingIosBackgroundPush(
+            payloadJson: arguments['payload'] as String,
+            deadline: DateTime.fromMillisecondsSinceEpoch(
+              arguments['deadlineMs'] as int,
+            ),
+            cancellation: cancellation,
+          ),
+        );
+        return;
+      }
+      if (call.method == 'backgroundPushExpired') {
+        _iosPushPayloadHandler?._iosWakes[call.arguments]?.cancel(
+          DiagnosticReason.backgroundNativeExpiration,
+        );
+        return;
+      }
       if (call.method != 'pushPayloadAvailable') {
         throw MissingPluginException('Unknown method ${call.method}');
       }
@@ -67,6 +110,15 @@ class FirebasePushPresentationHandler {
   }
 
   Future<void> handleForegroundMessage(RemoteMessage message) async {
+    if (!kIsWeb &&
+        Platform.isIOS &&
+        message.data.containsKey(_runnerDeadlineKey)) {
+      await handleIosBackgroundMessage(message.data);
+      return;
+    }
+    if (await _consumeSelfCheckIfPresent(message.data)) {
+      return;
+    }
     developer.log(
       '[fcm] foreground message id=${message.messageId}',
       name: 'FirebaseMessagingService',
@@ -86,6 +138,13 @@ class FirebasePushPresentationHandler {
       return;
     }
     await _applyPushSideEffects(message.data, source: 'foreground');
+    if (FirebasePushPayload.fromMap(message.data).isInternalControl) {
+      developer.log(
+        'push presentation suppressed reason=internal_control source=foreground',
+        name: 'FirebaseMessagingService',
+      );
+      return;
+    }
     await FirebasePushCallbackRegistry.emitPushOpened(
       Map<String, dynamic>.from(message.data),
       source: 'foreground',
@@ -93,6 +152,14 @@ class FirebasePushPresentationHandler {
   }
 
   Future<void> handleOpenedMessage(RemoteMessage message) async {
+    if (!kIsWeb &&
+        Platform.isIOS &&
+        message.data.containsKey(_runnerDeadlineKey)) {
+      return;
+    }
+    if (await _consumeSelfCheckIfPresent(message.data)) {
+      return;
+    }
     developer.log(
       '[fcm] opened message id=${message.messageId}',
       name: 'FirebaseMessagingService',
@@ -115,6 +182,14 @@ class FirebasePushPresentationHandler {
       message.data,
       source: 'opened',
     );
+    if (FirebasePushPayload.fromMap(message.data).isInternalControl) {
+      await _applyPushSideEffects(message.data, source: 'opened');
+      developer.log(
+        'push presentation suppressed reason=internal_control source=opened',
+        name: 'FirebaseMessagingService',
+      );
+      return;
+    }
     await FirebasePushCallbackRegistry.emitPushOpened(
       Map<String, dynamic>.from(message.data),
       source: 'opened',
@@ -171,6 +246,9 @@ class FirebasePushPresentationHandler {
     final normalized = payload.map(
       (key, value) => MapEntry(key.toString(), value),
     );
+    if (await _consumeSelfCheckIfPresent(normalized)) {
+      return;
+    }
     if (_shouldSkipDuplicatePush(normalized, source: 'native-fallback')) {
       return;
     }
@@ -188,10 +266,141 @@ class FirebasePushPresentationHandler {
       normalized,
       source: 'native-fallback',
     );
+    if (FirebasePushPayload.fromMap(normalized).isInternalControl) {
+      await _applyPushSideEffects(normalized, source: 'native-fallback');
+      developer.log(
+        'push presentation suppressed reason=internal_control source=native-fallback',
+        name: 'FirebaseMessagingService',
+      );
+      return;
+    }
     await FirebasePushCallbackRegistry.emitPushOpened(
       normalized,
       source: 'native-fallback',
     );
+  }
+
+  /// FlutterFire's iOS fallback reuses the active Runner payload/policy owner.
+  /// Before it exists, the bounded wake queue retains relay recovery intent.
+  static Future<void> handleIosBackgroundMessage(
+    Map<String, dynamic> data, {
+    DateTime? deadline,
+  }) async {
+    // Runner adds these fields to its local FlutterFire handoff. A value from
+    // the payload can only shorten the caller's budget.
+    final normalized = Map<String, dynamic>.from(data);
+    final rawDeadline = normalized.remove(_runnerDeadlineKey);
+    final token = normalized.remove(_runnerWakeTokenKey);
+    final cap = deadline ?? DateTime.now().add(const Duration(seconds: 20));
+    final nativeDeadline =
+        rawDeadline is int &&
+            rawDeadline >= 0 &&
+            rawDeadline < cap.millisecondsSinceEpoch
+        ? DateTime.fromMillisecondsSinceEpoch(rawDeadline)
+        : cap;
+    final handler = _iosPushPayloadHandler;
+    if (handler == null) {
+      await FirebasePushCallbackRegistry.emitBackgroundPush(
+        normalized,
+        deadline: nativeDeadline,
+      );
+      return;
+    }
+    if (token is String && token.length == 36) {
+      await handler._withIosWake(
+        token,
+        (cancellation) => handler._handleBackgroundPayload(
+          normalized,
+          deadline: nativeDeadline,
+          cancellation: cancellation,
+        ),
+      );
+    } else {
+      await handler._handleBackgroundPayload(
+        normalized,
+        deadline: nativeDeadline,
+      );
+    }
+  }
+
+  Future<void> _withIosWake(
+    String token,
+    Future<void> Function(InboundCancellation) run,
+  ) async {
+    final cancellation = InboundCancellation();
+    _iosWakes[token] = cancellation;
+    try {
+      await run(cancellation);
+    } finally {
+      if (identical(_iosWakes[token], cancellation)) _iosWakes.remove(token);
+    }
+  }
+
+  Future<void> handlePendingIosBackgroundPush({
+    String? payloadJson,
+    DateTime? deadline,
+    InboundCancellation? cancellation,
+  }) async {
+    if (kIsWeb || !Platform.isIOS) {
+      return;
+    }
+    final payload = payloadJson == null
+        ? await _consumePendingIosPushPayload()
+        : jsonDecode(payloadJson) as Map<String, dynamic>;
+    if (payload == null) {
+      return;
+    }
+    await _handleBackgroundPayload(
+      payload,
+      deadline: deadline,
+      cancellation: cancellation,
+    );
+  }
+
+  Future<void> _handleBackgroundPayload(
+    Map<String, dynamic> normalized, {
+    DateTime? deadline,
+    InboundCancellation? cancellation,
+  }) {
+    final execution = InboundExecution(
+      deadline: deadline ?? DateTime.now().add(const Duration(seconds: 20)),
+      cancellation: cancellation ?? InboundCancellation(),
+      diagnostic: AppFileLogger.newContext,
+      isNse: false,
+    );
+    return execution.run(() => _applyBackgroundPayload(normalized, execution));
+  }
+
+  Future<void> _applyBackgroundPayload(
+    Map<String, dynamic> normalized,
+    InboundExecution execution,
+  ) async {
+    execution.check();
+    // A duplicate wake must still await the current durable receive. A push
+    // cache hit is not proof that its relay envelope was committed.
+    if (await _consumeSelfCheckIfPresent(normalized)) {
+      return;
+    }
+    execution.check();
+    final moderation = await _payloadProcessor.applyModerationGate(
+      normalized,
+      source: 'ios-background',
+    );
+    if (moderation.shouldStopRegularHandling ||
+        _shouldDropForAccessControl(normalized, source: 'ios-background')) {
+      return;
+    }
+    execution.check();
+    await _applyPushSideEffects(normalized, source: 'ios-background');
+    await FirebasePushCallbackRegistry.emitBackgroundPush(
+      normalized,
+      deadline: execution.deadline,
+      cancellation: execution.cancellation,
+    );
+  }
+
+  Future<bool> _consumeSelfCheckIfPresent(Map<String, dynamic> data) async {
+    return await _selfCheckConsumer?.call(data) ?? false;
   }
 
   bool _shouldSkipDuplicatePush(
@@ -233,7 +442,10 @@ class FirebasePushPresentationHandler {
     if (payload.type.isEmpty || businessId.isEmpty) {
       return '';
     }
-    return '${payload.type}|${payload.senderPeerId}|$target|$businessId';
+    final callPhase = payload.isCallPayload
+        ? (payload.isCallEnd ? '|end' : '|invite')
+        : '';
+    return '${payload.type}|${payload.senderPeerId}|$target|$businessId$callPhase';
   }
 
   bool _shouldDropForAccessControl(
@@ -292,6 +504,13 @@ class FirebasePushPresentationHandler {
     final notification = message.notification;
     final data = message.data;
     final payload = FirebasePushPayload.fromMap(data);
+    if (payload.isInternalControl) {
+      developer.log(
+        'push presentation suppressed reason=internal_control source=display',
+        name: 'FirebaseMessagingService',
+      );
+      return;
+    }
     final fromPeerId = payload.senderPeerId.isNotEmpty
         ? payload.senderPeerId
         : 'unknown';
@@ -305,6 +524,7 @@ class FirebasePushPresentationHandler {
       await NotificationService.instance.showMessageNotification(
         fromPeerId: fromPeerId.toString(),
         message: body,
+        chatId: payload.groupId.isNotEmpty ? payload.groupId : fromPeerId,
       );
     }
   }

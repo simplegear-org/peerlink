@@ -6,10 +6,11 @@
 
 import 'dart:async';
 
+import 'package:peerlink/core/messaging/inbound_execution.dart';
+
 import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 
-import 'package:peerlink/core/messaging/chat_service.dart';
-import 'package:peerlink/features/chat/application/chat_runtime_api.dart';
+import 'package:peerlink/features/chat/application/chat_inbound_ports.dart';
 import 'package:peerlink/features/chat/domain/chat.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import 'package:peerlink/features/chat/application/chat_controller_models.dart';
@@ -19,12 +20,12 @@ import 'package:peerlink/features/chat/infrastructure/chat_repository.dart';
 
 class ChatReceiptService {
   const ChatReceiptService({
-    required ChatRuntimeApi facade,
+    required InboundGroupRuntimePort facade,
     required ChatOutboundCodec outboundCodec,
   }) : _facade = facade,
        _outboundCodec = outboundCodec;
 
-  final ChatRuntimeApi _facade;
+  final InboundGroupRuntimePort _facade;
   final ChatOutboundCodec _outboundCodec;
 
   Future<void> sendDeliveredForMessage(Message message, Chat chat) async {
@@ -72,23 +73,41 @@ class ChatReceiptService {
     required Map<String, Chat> chats,
     required ChatRepository chatRepository,
     required void Function(String peerId) notifyMessageUpdated,
+    InboundExecution? execution,
+    int maxStateBytes = 64 * 1024,
   }) async {
     final chatId = receipt.isGroup ? receipt.chatId : receipt.senderPeerId;
     final chat = chats[chatId];
     final peerId = chat?.peerId ?? chatId;
     var changed = false;
     for (final messageId in receipt.messageIds) {
-      await chatRepository.replaceMessage(peerId, messageId, (current) {
+      execution?.check();
+      Message transform(Message current) {
         if (current.incoming) {
           return current;
         }
-        final updated = _applyReceipt(current, receipt);
+        final updated = _applyReceipt(
+          current,
+          receipt,
+          monotonic: execution != null,
+        );
         if (identical(updated, current)) {
           return current;
         }
         changed = true;
         return updated;
-      });
+      }
+
+      if (execution == null) {
+        await chatRepository.replaceMessage(peerId, messageId, transform);
+      } else {
+        await chatRepository.replaceBoundedMessage(
+          peerId,
+          messageId,
+          maxStateBytes,
+          transform,
+        );
+      }
     }
     if (changed) {
       notifyMessageUpdated(peerId);
@@ -114,8 +133,9 @@ class ChatReceiptService {
 
   Message _applyReceipt(
     Message current,
-    IncomingMessageReceiptPayload receipt,
-  ) {
+    IncomingMessageReceiptPayload receipt, {
+    bool monotonic = false,
+  }) {
     final sender = receipt.senderPeerId.trim();
     if (sender.isEmpty) {
       return current;
@@ -123,10 +143,16 @@ class ChatReceiptService {
     final delivered = Map<String, int>.from(current.deliveredAtByPeer);
     final read = Map<String, int>.from(current.readAtByPeer);
     if (receipt.status == MessageReceiptStatus.read.name) {
-      read[sender] = receipt.atMs;
+      final previous = read[sender] ?? 0;
+      read[sender] = monotonic && previous > receipt.atMs
+          ? previous
+          : receipt.atMs;
       delivered.putIfAbsent(sender, () => receipt.atMs);
     } else if (receipt.status == MessageReceiptStatus.delivered.name) {
-      delivered[sender] = receipt.atMs;
+      final previous = delivered[sender] ?? 0;
+      delivered[sender] = monotonic && previous > receipt.atMs
+          ? previous
+          : receipt.atMs;
     } else {
       return current;
     }
@@ -181,19 +207,13 @@ class ChatReceiptService {
     );
     unawaited(
       _facade
-          .sendPayload(
-            targetPeerId,
-            text: payload,
-            kind: 'receipt',
-            messageId: 'receipt:$chatId:${status.name}:$atMs',
-          )
+          .sendControlMessage(targetPeerId, text: payload, kind: 'receipt')
           .catchError((error) {
             developer.log(
               '[chat] receipt send failed target=$targetPeerId chat=$chatId '
               'status=${status.name} error=$error',
               name: 'chat',
             );
-            return ChatSendReceipt.empty;
           }),
     );
   }

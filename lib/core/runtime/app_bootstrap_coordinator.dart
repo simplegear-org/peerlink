@@ -12,6 +12,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'app_file_logger.dart';
+import 'startup_diagnostics.dart';
 import 'contacts_repository.dart';
 import 'network_dependencies.dart';
 import 'server_health_coordinator.dart';
@@ -44,6 +45,10 @@ class AppBootstrapCoordinator {
     required Future<void> Function(HeadlessEvent event) onHeadlessTask,
   }) async {
     try {
+      StartupDiagnostics.mark(
+        'background_fetch:register:start',
+        engineRole: 'foreground',
+      );
       final status = await BackgroundFetch.status;
       if (status != BackgroundFetch.STATUS_AVAILABLE) {
         AppFileLogger.log('[background_fetch] unavailable status=$status');
@@ -79,6 +84,10 @@ class AppBootstrapCoordinator {
       if (!kIsWeb && Platform.isAndroid) {
         BackgroundFetch.registerHeadlessTask(onHeadlessTask);
       }
+      StartupDiagnostics.mark(
+        'background_fetch:register:done',
+        engineRole: 'foreground',
+      );
     } on PlatformException catch (error, stackTrace) {
       AppFileLogger.log(
         '[background_fetch] configure skipped error=$error',

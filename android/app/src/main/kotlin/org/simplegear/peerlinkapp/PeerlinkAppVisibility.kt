@@ -7,15 +7,12 @@
 package org.simplegear.peerlinkapp
 
 object PeerlinkAppVisibility {
-    @Volatile
-    var isForeground: Boolean = false
-        private set
-
+    val isForeground: Boolean
+        get() = org.simplegear.peerlink_message_notifications.PeerlinkCallNotificationRenderer.isForeground()
     fun markForeground() {
-        isForeground = true
+        org.simplegear.peerlink_message_notifications.PeerlinkCallNotificationRenderer.markForeground(true)
     }
-
     fun markBackground() {
-        isForeground = false
+        org.simplegear.peerlink_message_notifications.PeerlinkCallNotificationRenderer.markForeground(false)
     }
 }

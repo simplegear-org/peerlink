@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:peerlink/core/security/group_key_service.dart';
+import 'package:peerlink/core/runtime/structured_diagnostic.dart';
 
 class _MemoryGroupKeyStore implements GroupKeyStore {
   final Map<String, dynamic> data = <String, dynamic>{};
@@ -18,12 +19,105 @@ class _MemoryGroupKeyStore implements GroupKeyStore {
   }
 
   @override
+  Future<void> putAll(Map<String, dynamic> values) async {
+    data.addAll(values);
+  }
+
+  @override
   Future<void> delete(String key) async {
     data.remove(key);
   }
 }
 
 void main() {
+  test(
+    'rotation refuses exhausted or invalid version without mutating pair',
+    () async {
+      final store = _MemoryGroupKeyStore();
+      final service = GroupKeyService(store);
+      final key = base64Encode(List.filled(32, 7));
+      await service.applyIncomingGroupKey(
+        groupId: 'g',
+        groupKeyBase64: key,
+        keyVersion: GroupKeyService.maxSafeKeyVersion,
+      );
+      final before = Map.of(store.data);
+      await expectLater(
+        service.rotateGroupKey('g'),
+        throwsA(isA<GroupKeyVersionException>()),
+      );
+      await expectLater(
+        service.rotateGroupKey('g', minimumVersion: 0),
+        throwsA(isA<GroupKeyVersionException>()),
+      );
+      expect(store.data, before);
+    },
+  );
+  test(
+    'key-control classifies duplicate, old and conflict without secret output',
+    () async {
+      final store = _MemoryGroupKeyStore();
+      final keys = GroupKeyService(store);
+      final original = await keys.ensureGroupKey('PRIVATE_GROUP');
+      final lines = <String>[];
+      final context = DiagnosticLogger(
+        console: lines.add,
+        file: (_) => throw StateError('PRIVATE_SINK'),
+        enabled: (_) => true,
+      ).context();
+      expect(
+        await context.run(
+          () => keys.applyIncomingGroupKey(
+            groupId: 'PRIVATE_GROUP',
+            groupKeyBase64: original,
+            keyVersion: 1,
+          ),
+        ),
+        false,
+      );
+      expect(
+        jsonDecode(lines.last)['reason_code'],
+        'group_key_already_current',
+      );
+      await keys.rotateGroupKey('PRIVATE_GROUP');
+      expect(
+        await context.run(
+          () => keys.applyIncomingGroupKey(
+            groupId: 'PRIVATE_GROUP',
+            groupKeyBase64: original,
+            keyVersion: 1,
+          ),
+        ),
+        false,
+      );
+      expect(
+        jsonDecode(lines.last)['reason_code'],
+        'group_key_historical_retained',
+      );
+      final before = Map.of(store.data);
+      await expectLater(
+        context.run(
+          () => keys.applyIncomingGroupKey(
+            groupId: 'PRIVATE_GROUP',
+            groupKeyBase64: original,
+            keyVersion: 2,
+          ),
+        ),
+        throwsStateError,
+      );
+      expect(
+        jsonDecode(lines.last)['reason_code'],
+        'group_key_version_conflict',
+      );
+      expect(store.data, before);
+      expect(lines.join(), isNot(contains('PRIVATE')));
+      expect(lines.join(), isNot(contains(original)));
+      expect(
+        lines.map((line) => jsonDecode(line)['operation_id']),
+        everyElement(context.operationId),
+      );
+    },
+  );
   group('GroupKeyService', () {
     late _MemoryGroupKeyStore store;
     late GroupKeyService service;

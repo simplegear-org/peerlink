@@ -136,6 +136,7 @@ class NodeFacadeNetworkDelegate {
     String? relayScopeKind,
     String? relayBlobId,
     String? relayMessageId,
+    int? keyVersion,
   }) {
     return _node.sendGroupPushEvent(
       groupId: groupId,
@@ -143,6 +144,7 @@ class NodeFacadeNetworkDelegate {
       recipientUserIds: recipientUserIds,
       relayServers: relayServers,
       notificationType: notificationType,
+      keyVersion: keyVersion,
       relayServerId: relayServerId,
       relayScopeKind: relayScopeKind,
       relayBlobId: relayBlobId,

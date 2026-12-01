@@ -38,4 +38,13 @@ void main() {
       isFalse,
     );
   });
+
+  test('keeps relay outage recoverable for outgoing media', () {
+    expect(
+      RelayTransferStatus.isRecoverableOutgoing(
+        RelayTransferStatus.relayUnavailable,
+      ),
+      isTrue,
+    );
+  });
 }

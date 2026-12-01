@@ -4,10 +4,10 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import 'dart:async';
-
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 
+import 'package:peerlink/features/chat/application/chat_list_read_model.dart';
 import 'package:peerlink/features/chat/domain/chat.dart';
 import '../localization/app_strings.dart';
 import '../state/chat_controller.dart';
@@ -17,24 +17,30 @@ import '../../features/notifications/application/notification_mute_preferences.d
 import '../state/presence_service.dart';
 import '../widgets/compact_card_tile_styles.dart';
 import '../widgets/chat_tile.dart';
+import '../widgets/peer_display_name_builder.dart';
 import '../widgets/peer_avatar.dart';
 import 'chat_screen.dart';
 import 'chats_screen_view.dart';
+import '../performance/ui_performance_telemetry.dart';
 
 class ChatsScreen extends StatefulWidget {
+  final bool isVisible;
   final ChatController controller;
   final PresenceService presenceService;
   final AvatarService avatarService;
   final PeerProfileReadApi peerProfile;
   final NotificationMutePreferences? notificationMutes;
+  final UiPerformanceTelemetry? performanceTelemetry;
 
   const ChatsScreen({
     super.key,
+    this.isVisible = true,
     required this.controller,
     required this.presenceService,
     required this.avatarService,
     required this.peerProfile,
     this.notificationMutes,
+    this.performanceTelemetry,
   });
 
   @override
@@ -42,37 +48,8 @@ class ChatsScreen extends StatefulWidget {
 }
 
 class _ChatsScreenState extends State<ChatsScreen> {
-  StreamSubscription<String>? _messageSubscription;
-  StreamSubscription<String>? _avatarSubscription;
-
-  @override
-  void initState() {
-    super.initState();
-    _messageSubscription = widget.controller.messageUpdatesStream.listen((
-      peerId,
-    ) {
-      if (!mounted) return;
-      setState(() {});
-    });
-    _avatarSubscription = widget.avatarService.updatesStream.listen((_) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {});
-    });
-  }
-
-  @override
-  void dispose() {
-    _messageSubscription?.cancel();
-    _avatarSubscription?.cancel();
-    super.dispose();
-  }
-
   @override
   Widget build(BuildContext context) {
-    final chats = widget.controller.getChatsSorted();
-
     return Scaffold(
       appBar: AppBar(title: Text(context.strings.chats)),
       floatingActionButton: FloatingActionButton.extended(
@@ -81,58 +58,55 @@ class _ChatsScreenState extends State<ChatsScreen> {
         label: Text(context.strings.newChat),
       ),
       body: SafeArea(
-        child: CustomScrollView(
-          slivers: [
-            if (chats.isEmpty)
-              SliverFillRemaining(
-                hasScrollBody: false,
-                child: const ChatsEmptyState(),
-              )
-            else
-              SliverPadding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-                sliver: SliverList(
-                  delegate: SliverChildBuilderDelegate((context, index) {
-                    final chat = chats[index];
-                    return Padding(
-                      padding: EdgeInsets.only(
-                        bottom: index == chats.length - 1
-                            ? 0
-                            : CompactCardTileStyles.tileSeparatorHeight,
-                      ),
-                      child: ChatTile(
-                        preview: () => widget.controller.visiblePreview(chat),
-                        key: ValueKey('chat-${chat.peerId}'),
-                        chat: chat,
-                        avatar: PeerAvatar(
-                          peerId: chat.peerId,
-                          displayName: chat.name,
+        child: _VisibilityAwareValueListenableBuilder<List<String>>(
+          isVisible: widget.isVisible,
+          valueListenable: widget.controller.chatListReadModel.orderedPeerIds,
+          builder: (context, peerIds, _) => CustomScrollView(
+            slivers: [
+              if (peerIds.isEmpty)
+                const SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: ChatsEmptyState(),
+                )
+              else
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                  sliver: SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (context, index) {
+                        final peerId = peerIds[index];
+                        return _ChatListRow(
+                          key: ValueKey<String>('chat-$peerId'),
+                          item: widget.controller.chatListReadModel.itemForPeer(
+                            peerId,
+                          ),
+                          isLast: index == peerIds.length - 1,
+                          controller: widget.controller,
+                          presenceService: widget.presenceService,
                           avatarService: widget.avatarService,
-                          imagePath: chat.isGroup ? chat.avatarPath : null,
-                          size: CompactCardTileStyles.avatarSize,
-                        ),
-                        onTap: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => ChatScreen(
-                                chat: chat,
-                                controller: widget.controller,
-                                presenceService: widget.presenceService,
-                                avatarService: widget.avatarService,
-                                peerProfile: widget.peerProfile,
-                                notificationMutes: widget.notificationMutes,
-                              ),
-                            ),
-                          );
-                        },
-                        onDeleteRequested: () => _confirmAndDeleteChat(chat),
-                      ),
-                    );
-                  }, childCount: chats.length),
+                          peerProfile: widget.peerProfile,
+                          notificationMutes: widget.notificationMutes,
+                          performanceTelemetry: widget.performanceTelemetry,
+                          isVisible: widget.isVisible,
+                          onDeleteRequested: _confirmAndDeleteChat,
+                        );
+                      },
+                      childCount: peerIds.length,
+                      findChildIndexCallback: (key) {
+                        if (key is! ValueKey<String> ||
+                            !key.value.startsWith('chat-')) {
+                          return null;
+                        }
+                        final index = peerIds.indexOf(
+                          key.value.substring('chat-'.length),
+                        );
+                        return index < 0 ? null : index;
+                      },
+                    ),
+                  ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -190,14 +164,18 @@ class _ChatsScreenState extends State<ChatsScreen> {
       builder: (ctx) {
         return SafeArea(
           child: ListView.separated(
-            shrinkWrap: true,
             itemCount: contacts.length,
             separatorBuilder: (_, index) => const Divider(height: 1),
             itemBuilder: (context, index) {
               final contact = contacts[index];
               return ListTile(
+                key: ValueKey<String>('direct-contact-${contact.peerId}'),
                 leading: const CircleAvatar(child: Icon(Icons.person_rounded)),
-                title: Text(contact.name),
+                title: Text(
+                  widget.peerProfile
+                      .readForPeer(contact.peerId)
+                      .preferredDisplayName,
+                ),
                 subtitle: Text(contact.shortId()),
                 onTap: () async {
                   final chat = await widget.controller.createDirectChat(
@@ -219,7 +197,6 @@ class _ChatsScreenState extends State<ChatsScreen> {
     if (!mounted || selected == null) {
       return;
     }
-    setState(() {});
     await Navigator.push(
       context,
       MaterialPageRoute(
@@ -230,6 +207,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
           avatarService: widget.avatarService,
           peerProfile: widget.peerProfile,
           notificationMutes: widget.notificationMutes,
+          performanceTelemetry: widget.performanceTelemetry,
         ),
       ),
     );
@@ -303,9 +281,16 @@ class _ChatsScreenState extends State<ChatsScreen> {
                             contact.peerId,
                           );
                           return CheckboxListTile(
+                            key: ValueKey<String>(
+                              'group-contact-${contact.peerId}',
+                            ),
                             value: selected,
                             controlAffinity: ListTileControlAffinity.leading,
-                            title: Text(contact.name),
+                            title: Text(
+                              widget.peerProfile
+                                  .readForPeer(contact.peerId)
+                                  .preferredDisplayName,
+                            ),
                             subtitle: Text(contact.shortId()),
                             onChanged: isCreating
                                 ? null
@@ -383,7 +368,6 @@ class _ChatsScreenState extends State<ChatsScreen> {
     if (!mounted || createdChat == null) {
       return;
     }
-    setState(() {});
     await Navigator.push(
       context,
       MaterialPageRoute(
@@ -394,6 +378,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
           avatarService: widget.avatarService,
           peerProfile: widget.peerProfile,
           notificationMutes: widget.notificationMutes,
+          performanceTelemetry: widget.performanceTelemetry,
         ),
       ),
     );
@@ -433,7 +418,6 @@ class _ChatsScreenState extends State<ChatsScreen> {
       if (!mounted) {
         return true;
       }
-      setState(() {});
       return true;
     } catch (error) {
       if (!mounted) {
@@ -448,11 +432,158 @@ class _ChatsScreenState extends State<ChatsScreen> {
 
   String _deleteChatDialogContent(Chat chat, AppStrings strings) {
     if (!chat.isGroup) {
-      return strings.deleteChatContent(chat.name);
+      return strings.deleteChatContent(
+        widget.peerProfile.readForPeer(chat.peerId).preferredDisplayName,
+      );
     }
     final isOwner = chat.ownerPeerId == widget.controller.localPeerId;
     return isOwner
         ? strings.deleteGroupChatContent(chat.name)
         : strings.deleteGroupChatLocalContent(chat.name);
   }
+}
+
+class _ChatListRow extends StatelessWidget {
+  const _ChatListRow({
+    super.key,
+    required this.item,
+    required this.isLast,
+    required this.controller,
+    required this.presenceService,
+    required this.avatarService,
+    required this.peerProfile,
+    required this.notificationMutes,
+    required this.performanceTelemetry,
+    required this.onDeleteRequested,
+    required this.isVisible,
+  });
+
+  final ValueListenable<ChatListItem?> item;
+  final bool isLast;
+  final ChatController controller;
+  final PresenceService presenceService;
+  final AvatarService avatarService;
+  final PeerProfileReadApi peerProfile;
+  final NotificationMutePreferences? notificationMutes;
+  final UiPerformanceTelemetry? performanceTelemetry;
+  final Future<bool> Function(Chat chat) onDeleteRequested;
+  final bool isVisible;
+
+  @override
+  Widget build(BuildContext context) {
+    return _VisibilityAwareValueListenableBuilder<ChatListItem?>(
+      isVisible: isVisible,
+      valueListenable: item,
+      builder: (context, value, _) {
+        if (value == null) return const SizedBox.shrink();
+        final chat = value.chat;
+        return Padding(
+          padding: EdgeInsets.only(
+            bottom: isLast ? 0 : CompactCardTileStyles.tileSeparatorHeight,
+          ),
+          child: PeerDisplayNameBuilder(
+            peerId: chat.peerId,
+            profile: peerProfile,
+            isActive: isVisible && !chat.isGroup,
+            builder: (context, displayName) => ChatTile(
+              preview: value.preview,
+              unreadCount: value.unreadCount,
+              displayName: chat.isGroup ? value.name : displayName,
+              chat: chat,
+              avatar: PeerAvatar(
+                peerId: chat.peerId,
+                displayName: chat.isGroup ? value.name : displayName,
+                avatarService: avatarService,
+                imagePath: chat.isGroup ? chat.avatarPath : null,
+                size: CompactCardTileStyles.avatarSize,
+                isActive: isVisible,
+              ),
+              onTap: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => ChatScreen(
+                      chat: chat,
+                      controller: controller,
+                      presenceService: presenceService,
+                      avatarService: avatarService,
+                      peerProfile: peerProfile,
+                      notificationMutes: notificationMutes,
+                      performanceTelemetry: performanceTelemetry,
+                    ),
+                  ),
+                );
+              },
+              onDeleteRequested: () => onDeleteRequested(chat),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _VisibilityAwareValueListenableBuilder<T> extends StatefulWidget {
+  const _VisibilityAwareValueListenableBuilder({
+    required this.valueListenable,
+    required this.isVisible,
+    required this.builder,
+  });
+
+  final ValueListenable<T> valueListenable;
+  final bool isVisible;
+  final ValueWidgetBuilder<T> builder;
+
+  @override
+  State<_VisibilityAwareValueListenableBuilder<T>> createState() =>
+      _VisibilityAwareValueListenableBuilderState<T>();
+}
+
+class _VisibilityAwareValueListenableBuilderState<T>
+    extends State<_VisibilityAwareValueListenableBuilder<T>> {
+  late T _value;
+
+  @override
+  void initState() {
+    super.initState();
+    _value = widget.valueListenable.value;
+    _updateSubscription();
+  }
+
+  @override
+  void didUpdateWidget(
+    covariant _VisibilityAwareValueListenableBuilder<T> oldWidget,
+  ) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.valueListenable != widget.valueListenable) {
+      oldWidget.valueListenable.removeListener(_handleValueChanged);
+      _value = widget.valueListenable.value;
+    }
+    if (oldWidget.isVisible != widget.isVisible ||
+        oldWidget.valueListenable != widget.valueListenable) {
+      _updateSubscription();
+    }
+  }
+
+  void _updateSubscription() {
+    widget.valueListenable.removeListener(_handleValueChanged);
+    if (widget.isVisible) {
+      _value = widget.valueListenable.value;
+      widget.valueListenable.addListener(_handleValueChanged);
+    }
+  }
+
+  void _handleValueChanged() {
+    if (!mounted || !widget.isVisible) return;
+    setState(() => _value = widget.valueListenable.value);
+  }
+
+  @override
+  void dispose() {
+    widget.valueListenable.removeListener(_handleValueChanged);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _value, null);
 }

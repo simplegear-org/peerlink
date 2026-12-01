@@ -1,0 +1,4 @@
+// Stage 3 explicit OS-expiry observation after read-only admission. Not ordinary.
+#include "ProductionNseAdmission.xcconfig"
+NSE_PRODUCTION_ADMISSION_EXPIRY = YES
+PEERLINK_ADMISSION_CONDITIONS_PeerLinkNotificationService = PEERLINK_NSE_PRODUCTION_ADMISSION PEERLINK_NSE_ACCEPTANCE_EXPIRY

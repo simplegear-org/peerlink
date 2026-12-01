@@ -34,6 +34,7 @@ class AppDeepLinkCoordinator {
     required void Function() showContactsTab,
     required void Function() showCallsTab,
     required void Function() showSettingsTab,
+    required Future<void> Function(String chatId) openPersistedChat,
     required void Function() onServerSettingsMerged,
     required void Function() onAccountPairingRequestSent,
     required void Function(String displayName) onContactAdded,
@@ -50,6 +51,7 @@ class AppDeepLinkCoordinator {
        _showContactsTab = showContactsTab,
        _showCallsTab = showCallsTab,
        _showSettingsTab = showSettingsTab,
+       _openPersistedChat = openPersistedChat,
        _onServerSettingsMerged = onServerSettingsMerged,
        _onAccountPairingRequestSent = onAccountPairingRequestSent,
        _onContactAdded = onContactAdded,
@@ -67,6 +69,7 @@ class AppDeepLinkCoordinator {
   final void Function() _showContactsTab;
   final void Function() _showCallsTab;
   final void Function() _showSettingsTab;
+  final Future<void> Function(String chatId) _openPersistedChat;
   final void Function() _onServerSettingsMerged;
   final void Function() _onAccountPairingRequestSent;
   final void Function(String displayName) _onContactAdded;
@@ -129,6 +132,13 @@ class AppDeepLinkCoordinator {
         await _handleCallDeepLink(uri);
         return;
       }
+      if (uri != null && uri.scheme == 'peerlink' && uri.host == 'chat') {
+        final chatId = uri.queryParameters['chatId']?.trim() ?? '';
+        if (chatId.isNotEmpty) {
+          await _openPersistedChat(chatId);
+        }
+        return;
+      }
       final shortInviteUri = uri == null ? null : resolveShortInviteUri(uri);
       if (shortInviteUri != null) {
         if (_shouldDropExternalInteraction('deep_link_invite')) return;
@@ -136,7 +146,12 @@ class AppDeepLinkCoordinator {
           shortInviteUri,
         );
         if (result?.isCompleted == true) {
-          _onContactAdded(result!.displayName!);
+          _onContactAdded(
+            _settingsController.peerDisplayName(
+              result!.peerId!,
+              profileNameHint: result.displayName,
+            ),
+          );
         } else if (result?.error != null) {
           throw result!.error!;
         }
@@ -208,7 +223,22 @@ class AppDeepLinkCoordinator {
         callId: pushPayload.callId,
         mediaType: pushPayload.callMediaType,
       );
-      unawaited(_syncCallRoute(_calls.callState));
+      final state = _calls.callState;
+      if (pushPayload.callAction == 'answer' ||
+          pushPayload.callAction == 'decline') {
+        // A stale notification must never accept/reject another current call.
+        if (!state.isIncoming ||
+            state.callId != pushPayload.callId ||
+            state.peerId != pushPayload.callPeerId) {
+          return;
+        }
+        if (pushPayload.callAction == 'answer') {
+          await _calls.acceptIncomingCall();
+        } else {
+          await _calls.rejectIncomingCall();
+        }
+      }
+      await _syncCallRoute(_calls.callState);
       return;
     }
     _showCallsTab();
@@ -301,7 +331,7 @@ class AppDeepLinkCoordinator {
       Contact(peerId: invite.peerId, name: displayName),
     );
     _showContactsTab();
-    _onContactAdded(displayName);
+    _onContactAdded(_settingsController.peerDisplayName(invite.peerId));
   }
 
   bool _shouldDropExternalInteraction(String label) {

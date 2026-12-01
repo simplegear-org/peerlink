@@ -386,11 +386,16 @@ class SettingsScreenPairingActions {
               Text(strings.accountId, style: theme.textTheme.labelMedium),
               const SizedBox(height: 4),
               SelectableText(payload.accountId),
-              if (payload.displayName.isNotEmpty) ...[
+              ...[
                 const SizedBox(height: 12),
                 Text(strings.name, style: theme.textTheme.labelMedium),
                 const SizedBox(height: 4),
-                SelectableText(payload.displayName),
+                SelectableText(
+                  controller.peerDisplayName(
+                    payload.targetPeerId,
+                    profileNameHint: payload.displayName,
+                  ),
+                ),
               ],
               const SizedBox(height: 12),
               Text(strings.currentDevice, style: theme.textTheme.labelMedium),
@@ -502,11 +507,16 @@ class SettingsScreenPairingActions {
               ),
               const SizedBox(height: 4),
               SelectableText(payload.accountId),
-              if (payload.displayName.isNotEmpty) ...[
+              ...[
                 const SizedBox(height: 12),
                 Text(strings.name, style: theme.textTheme.labelMedium),
                 const SizedBox(height: 4),
-                SelectableText(payload.displayName),
+                SelectableText(
+                  controller.peerDisplayName(
+                    payload.targetPeerId,
+                    profileNameHint: payload.displayName,
+                  ),
+                ),
               ],
               const SizedBox(height: 12),
               Text(strings.currentDevice, style: theme.textTheme.labelMedium),

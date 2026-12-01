@@ -5,7 +5,7 @@ import 'package:peerlink/features/moderation/application/moderation_report_servi
 class StorageModerationReportOutbox implements ModerationReportOutbox {
   const StorageModerationReportOutbox(this._settingsBox);
 
-  final SecureStorageBox _settingsBox;
+  final ApplicationStateBox _settingsBox;
 
   @override
   List<Map<String, dynamic>> read() {

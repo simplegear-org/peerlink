@@ -37,21 +37,7 @@ class NodeFacadeCallsDelegate {
     return _calls.rejectIncomingCall();
   }
 
-  Future<void> endCall() async {
-    final state = _calls.state;
-    final peerId = state.peerId;
-    final callId = state.callId;
-    final shouldSendVoipEnd =
-        state.direction == CallDirection.outgoing &&
-        peerId != null &&
-        peerId.isNotEmpty &&
-        callId != null &&
-        callId.isNotEmpty;
-    if (shouldSendVoipEnd) {
-      unawaited(_sendCallEndPushBestEffort(peerId: peerId, callId: callId));
-    }
-    return _calls.endCall();
-  }
+  Future<void> endCall() => _calls.endCall();
 
   Future<void> toggleCallMuted() {
     return _calls.toggleMuted();
@@ -105,13 +91,6 @@ class NodeFacadeCallsDelegate {
     } catch (_) {
       rethrow;
     }
-    unawaited(
-      _sendCallInvitePushBestEffort(
-        peerId: peerId,
-        callId: callId,
-        mediaType: mediaType,
-      ),
-    );
     final stateAfterStart = _calls.state;
     final signalingInviteWasSent =
         stateAfterStart.callId == callId &&
@@ -119,9 +98,14 @@ class NodeFacadeCallsDelegate {
         stateAfterStart.phase != CallPhase.failed &&
         stateAfterStart.phase != CallPhase.idle &&
         stateAfterStart.phase != CallPhase.ended;
-    if (!signalingInviteWasSent) {
-      unawaited(_sendCallEndPushBestEffort(peerId: peerId, callId: callId));
-    }
+    if (!signalingInviteWasSent) return;
+    unawaited(
+      _sendCallInvitePushBestEffort(
+        peerId: peerId,
+        callId: callId,
+        mediaType: mediaType,
+      ),
+    );
   }
 
   Future<void> _sendCallInvitePushBestEffort({
@@ -138,14 +122,5 @@ class NodeFacadeCallsDelegate {
     } catch (_) {
       // Call push is best-effort; signaling path remains source of truth.
     }
-  }
-
-  Future<void> _sendCallEndPushBestEffort({
-    required String peerId,
-    required String callId,
-  }) async {
-    try {
-      await _node.sendCallEndPushEvent(calleeUserId: peerId, callId: callId);
-    } catch (_) {}
   }
 }

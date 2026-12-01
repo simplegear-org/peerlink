@@ -7,7 +7,6 @@
 import 'dart:async';
 import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 
-import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 
 import '../runtime/account_membership_update_payload.dart';
@@ -15,25 +14,10 @@ import '../runtime/app_file_logger.dart';
 import '../runtime/moderation_policy_service.dart';
 import '../runtime/push_token_service.dart';
 import '../runtime/storage_service.dart';
-import '../notification/notification_service.dart';
 import 'firebase_push_callback_registry.dart';
 import 'firebase_push_inbound_service.dart';
 import 'firebase_push_models.dart';
 import 'firebase_push_token_lifecycle.dart';
-
-@pragma('vm:entry-point')
-Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
-  try {
-    await Firebase.initializeApp();
-  } catch (_) {
-    // Firebase may already be initialized in the background isolate.
-  }
-  final storage = StorageService();
-  await storage.init();
-  NotificationService.instance.configureStorage(storage);
-  final inbound = FirebasePushInboundService(storage: storage);
-  await inbound.handleBackgroundMessage(message);
-}
 
 class FirebaseMessagingService {
   FirebaseMessagingService({
@@ -107,6 +91,12 @@ class FirebaseMessagingService {
     callback,
   ) => FirebasePushCallbackRegistry.onPushOpened = callback;
 
+  static Future<void> Function(Map<String, dynamic> data)?
+  get onBackgroundPush => FirebasePushCallbackRegistry.onBackgroundPush;
+  static set onBackgroundPush(
+    Future<void> Function(Map<String, dynamic> data)? callback,
+  ) => FirebasePushCallbackRegistry.onBackgroundPush = callback;
+
   final FirebaseMessaging _messaging;
   final FirebasePushTokenLifecycle _tokenLifecycle;
   final FirebasePushInboundService _inbound;
@@ -157,6 +147,10 @@ class FirebaseMessagingService {
       await active._inbound.handlePendingIosPushFallback();
     }
     await FirebasePushCallbackRegistry.consumePendingOpenedPushIfAny();
+  }
+
+  static Future<void> consumePendingBackgroundPushIfAny() {
+    return FirebasePushCallbackRegistry.consumePendingBackgroundPushIfAny();
   }
 
   void _log(String message, {Object? error, StackTrace? stackTrace}) {

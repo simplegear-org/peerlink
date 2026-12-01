@@ -5,8 +5,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import '../relay/relay_models.dart';
+import '../runtime/app_file_logger.dart';
+import '../runtime/structured_diagnostic.dart';
 
 import 'reliable_pending_operation_store.dart';
+import 'inbound_execution.dart';
 
 typedef ReliableRetryOperation =
     Future<bool> Function(ReliablePendingOperation operation);
@@ -20,6 +24,8 @@ class ReliableRetryScheduler {
   final bool Function() _hasPendingOperations;
   final List<ReliablePendingOperation> Function() _pendingOperations;
   final Future<void> Function(String operationId) _removeOperation;
+  final Future<void> Function(ReliablePendingOperation)?
+  _removeCurrentKeyOperation;
   final Future<void> Function() _persistOperations;
   final ReliableRetryOperation _retryOperation;
   final void Function(ReliablePendingOperation operation, Object error)
@@ -30,6 +36,10 @@ class ReliableRetryScheduler {
   final int _maxAttempts;
   Timer? _timer;
   bool _retryInProgress = false;
+  InboundCancellation? _automaticCancellation;
+  Completer<void>? _idle;
+  bool _automatic = true;
+  int _epoch = 0;
 
   ReliableRetryScheduler({
     required bool Function() isDisposed,
@@ -37,6 +47,7 @@ class ReliableRetryScheduler {
     required bool Function() hasPendingOperations,
     required List<ReliablePendingOperation> Function() pendingOperations,
     required Future<void> Function(String operationId) removeOperation,
+    Future<void> Function(ReliablePendingOperation)? removeCurrentKeyOperation,
     required Future<void> Function() persistOperations,
     required ReliableRetryOperation retryOperation,
     required void Function(ReliablePendingOperation operation, Object error)
@@ -50,6 +61,7 @@ class ReliableRetryScheduler {
        _hasPendingOperations = hasPendingOperations,
        _pendingOperations = pendingOperations,
        _removeOperation = removeOperation,
+       _removeCurrentKeyOperation = removeCurrentKeyOperation,
        _persistOperations = persistOperations,
        _retryOperation = retryOperation,
        _onError = onError,
@@ -59,20 +71,86 @@ class ReliableRetryScheduler {
        _maxAttempts = maxAttempts;
 
   void schedule() {
-    if (_isDisposed()) {
+    if (_isDisposed() || !_automatic) {
       return;
     }
-    _timer ??= Timer.periodic(const Duration(seconds: 5), (_) {
-      unawaited(retryDueOperations());
-    });
+    _timer ??= InboundExecution.withoutScope(
+      () => Timer.periodic(const Duration(seconds: 5), (_) {
+        if (_retryInProgress) return;
+        final epoch = _epoch;
+        final execution = InboundExecution(
+          deadline: DateTime.now().add(const Duration(minutes: 5)),
+          cancellation: _automaticCancellation = InboundCancellation(),
+          isNse: false,
+          boundedHttp: false,
+        );
+        unawaited(
+          execution.run(() async {
+            try {
+              await retryDueOperations(
+                canContinue: () => epoch == _epoch && execution.canContinue,
+              );
+            } catch (error) {
+              execution.diagnostic.event(
+                DiagnosticEventCode.reliableRetry,
+                DiagnosticComponent.chat,
+                DiagnosticStage.completion,
+                DiagnosticResult.deferred,
+                reason: classifyDiagnosticError(error),
+              );
+            } finally {
+              _automaticCancellation = null;
+            }
+          }),
+        );
+      }),
+    );
   }
 
-  Future<void> retryDueOperations() async {
-    if (_retryInProgress) {
-      _log('pending:retry skipped reason=in-progress');
-      return;
+  void setAutomatic(bool allowed) {
+    if (_automatic == allowed) return;
+    _automatic = allowed;
+    _epoch++;
+    if (!allowed) {
+      _automaticCancellation?.cancel();
+      cancel();
+    } else if (_hasPendingOperations()) {
+      schedule();
     }
-    if (_isDisposed() || !_isRelayEnabled() || !_hasPendingOperations()) {
+  }
+
+  Future<void> retryDueOperations({
+    bool Function()? canContinue,
+    bool keyControlsOnly = false,
+  }) async {
+    final execution = InboundExecution.current;
+    while (_retryInProgress) {
+      // Timer ticks coalesce; a bounded wake waits for the previous owner.
+      if (!keyControlsOnly || execution == null) {
+        _log('pending:retry skipped reason=in-progress');
+        return;
+      }
+      if (_isDisposed() || canContinue?.call() == false) return;
+      final idle = _idle!.future;
+      try {
+        await execution.wait(() => idle);
+      } on InboundStopped catch (error) {
+        execution.diagnostic.event(
+          DiagnosticEventCode.reliableRetry,
+          DiagnosticComponent.chat,
+          DiagnosticStage.admission,
+          DiagnosticResult.deferred,
+          reason: classifyDiagnosticError(error),
+          retryable: true,
+        );
+        rethrow;
+      }
+    }
+    execution?.check();
+    if (_isDisposed() ||
+        canContinue?.call() == false ||
+        !_isRelayEnabled() ||
+        !_hasPendingOperations()) {
       if (!_hasPendingOperations()) {
         cancel();
       }
@@ -80,6 +158,7 @@ class ReliableRetryScheduler {
     }
 
     _retryInProgress = true;
+    _idle = Completer<void>();
     try {
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final operations = _pendingOperations()
@@ -96,6 +175,8 @@ class ReliableRetryScheduler {
 
       var processed = 0;
       for (final operation in operations) {
+        if (_isDisposed() || canContinue?.call() == false) break;
+        if (keyControlsOnly && !operation.isKeyDelivery) continue;
         if (operation.nextAttemptMs > nowMs) {
           continue;
         }
@@ -104,35 +185,72 @@ class ReliableRetryScheduler {
         }
         processed += 1;
         _log('pending:retry due ${operation.diagnosticsSummary(nowMs: nowMs)}');
-        if (operation.attempts >= _maxAttempts) {
-          await _giveUp(operation, reason: 'max-attempts-before-send');
+        final deadline = operation.keyDeadlineMs;
+        if (deadline != null
+            ? deadline <= nowMs
+            : operation.attempts >= _maxAttempts) {
+          if (deadline != null) {
+            AppFileLogger.newContext.event(
+              DiagnosticEventCode.reliableRetry,
+              DiagnosticComponent.chat,
+              DiagnosticStage.validation,
+              DiagnosticResult.deferred,
+              reason: DiagnosticReason.groupKeyTransportExpired,
+              attempt: operation.attempts + 1,
+            );
+          }
+          await _giveUp(
+            operation,
+            reason: deadline == null ? 'max-attempts-before-send' : 'expired',
+          );
           continue;
         }
         try {
-          final sent = await _retryOperation(operation);
+          final sent =
+              await (InboundExecution.current?.diagnostic ??
+                      AppFileLogger.newContext)
+                  .trace(
+                    DiagnosticEventCode.reliableRetry,
+                    DiagnosticComponent.chat,
+                    DiagnosticStage.dispatch,
+                    () => _retryOperation(operation),
+                    attempt: operation.attempts + 1,
+                    outcome: (sent) => sent
+                        ? DiagnosticResult.success
+                        : DiagnosticResult.deferred,
+                    reason: (sent) => sent
+                        ? DiagnosticReason.none
+                        : DiagnosticReason.retryRequired,
+                  );
           if (sent) {
             _log(
               'pending:retry sent ${operation.diagnosticsSummary(nowMs: nowMs)}',
             );
-            await _removeOperation(operation.operationId);
+            await _remove(operation);
             continue;
           }
           operation.registerFailure();
-          if (operation.attempts >= _maxAttempts) {
+          if (deadline == null && operation.attempts >= _maxAttempts) {
             await _giveUp(operation, reason: 'max-attempts');
             continue;
           }
           _log('pending:retry deferred ${operation.diagnosticsSummary()}');
           await _persistOperations();
+        } on InboundStopped {
+          break;
+        } on RelayGroupMembershipRejected {
+          await _remove(operation);
+          continue;
         } catch (error) {
+          if (canContinue?.call() == false) break;
           operation.registerFailure();
-          if (operation.attempts >= _maxAttempts) {
+          if (deadline == null && operation.attempts >= _maxAttempts) {
             await _giveUp(operation, reason: 'max-attempts', error: error);
             continue;
           }
           _log(
             'pending:retry exception ${operation.diagnosticsSummary()} '
-            'error=$error',
+            '${operation.isKeyDelivery ? "" : "error=$error"}',
           );
           await _persistOperations();
           _onError(operation, error);
@@ -144,7 +262,15 @@ class ReliableRetryScheduler {
       }
     } finally {
       _retryInProgress = false;
+      _idle!.complete();
+      _idle = null;
     }
+  }
+
+  Future<void> stopAndWait() async {
+    cancel();
+    _automaticCancellation?.cancel();
+    await _idle?.future;
   }
 
   Future<void> _giveUp(
@@ -155,11 +281,16 @@ class ReliableRetryScheduler {
     _log(
       'pending:retry giveup reason=$reason '
       '${operation.diagnosticsSummary()}'
-      '${error == null ? "" : " error=$error"}',
+      '${error == null || operation.isKeyDelivery ? "" : " error=$error"}',
     );
-    await _removeOperation(operation.operationId);
+    await _remove(operation);
     _onGiveUp(operation);
   }
+
+  Future<void> _remove(ReliablePendingOperation operation) =>
+      operation.isKeyDelivery && _removeCurrentKeyOperation != null
+      ? _removeCurrentKeyOperation(operation)
+      : _removeOperation(operation.operationId);
 
   void cancel() {
     _timer?.cancel();

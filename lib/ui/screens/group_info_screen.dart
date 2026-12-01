@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'package:flutter/material.dart';
+import 'dart:async';
+import 'package:peerlink/core/security/group_key_delivery.dart';
 import 'package:peerlink/features/chat/domain/chat.dart';
 import 'package:peerlink/features/profile/application/avatar_service.dart';
 import 'package:peerlink/features/profile/application/peer_profile_read_model.dart';
@@ -32,6 +34,9 @@ class GroupInfoScreen extends StatefulWidget {
     this.localPeerId,
     this.onAddParticipantsPressed,
     this.onRemoveParticipantPressed,
+    this.readKeyDelivery,
+    this.groupUpdates,
+    this.onRotateKey,
   });
 
   final Chat chat;
@@ -45,12 +50,163 @@ class GroupInfoScreen extends StatefulWidget {
   final String? localPeerId;
   final Future<void> Function()? onAddParticipantsPressed;
   final Future<void> Function(String peerId)? onRemoveParticipantPressed;
+  final Future<KeyDeliveryProgress> Function()? readKeyDelivery;
+  final Stream<String>? groupUpdates;
+  final Future<void> Function()? onRotateKey;
 
   @override
   State<GroupInfoScreen> createState() => _GroupInfoScreenState();
 }
 
-class _GroupInfoScreenState extends State<GroupInfoScreen> {
+class _GroupInfoScreenState extends State<GroupInfoScreen>
+    with WidgetsBindingObserver {
+  StreamSubscription<String>? _nameSubscription;
+  StreamSubscription<String>? _groupSubscription;
+  KeyDeliveryProgress? _delivery;
+  bool _readingDelivery = false;
+  bool _rotating = false;
+  bool _foreground = false;
+  bool _refreshPending = false;
+  int _projectionGeneration = 0;
+
+  bool get _canReadDelivery =>
+      widget.chat.canManageParticipants(widget.localPeerId ?? '') &&
+      widget.readKeyDelivery != null;
+
+  Future<void> _refreshDelivery() async {
+    if (!mounted || !_foreground || _rotating || !_canReadDelivery) return;
+    if (_readingDelivery) {
+      _refreshPending = true;
+      return;
+    }
+    final generation = _projectionGeneration;
+    _readingDelivery = true;
+    try {
+      final value = await widget.readKeyDelivery!();
+      if (_canPublish(generation)) setState(() => _delivery = value);
+    } catch (_) {
+      // The application read records the typed storage/authority failure.
+      if (_canPublish(generation)) setState(() => _delivery = null);
+    } finally {
+      _readingDelivery = false;
+      if (_refreshPending) {
+        _refreshPending = false;
+        unawaited(_refreshDelivery());
+      }
+    }
+  }
+
+  bool _canPublish(int generation) =>
+      mounted &&
+      _foreground &&
+      !_rotating &&
+      _canReadDelivery &&
+      generation == _projectionGeneration;
+
+  void _invalidateDelivery() {
+    _projectionGeneration++;
+    setState(() => _delivery = null);
+    unawaited(_refreshDelivery());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final foreground = state == AppLifecycleState.resumed;
+    if (foreground == _foreground) return;
+    _foreground = foreground;
+    _invalidateDelivery();
+  }
+
+  Future<void> _rotateKey() async {
+    if (_rotating ||
+        !_foreground ||
+        !_canReadDelivery ||
+        widget.onRotateKey == null) {
+      return;
+    }
+    setState(() => _rotating = true);
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(context.strings.groupKeyRotate),
+          content: Text(context.strings.groupKeyRotateConfirm),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(context.strings.cancel),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(context.strings.groupKeyRotate),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted || !_foreground || !_canReadDelivery) {
+        return;
+      }
+      _projectionGeneration++;
+      setState(() => _delivery = null);
+      await widget.onRotateKey!();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(context.strings.groupKeyRotateFailed)),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _rotating = false);
+        await _refreshDelivery();
+      }
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final binding = WidgetsBinding.instance;
+    binding.addObserver(this);
+    _foreground = binding.lifecycleState == AppLifecycleState.resumed;
+    _subscribeToGroup();
+    unawaited(_refreshDelivery());
+    _nameSubscription = widget.peerProfile.updatesStream.listen((peerId) {
+      if (mounted && widget.chat.memberPeerIds.contains(peerId)) {
+        setState(() {});
+      }
+    });
+  }
+
+  void _subscribeToGroup() {
+    _groupSubscription = widget.groupUpdates?.listen((groupId) {
+      if (mounted && (groupId.isEmpty || groupId == widget.chat.peerId)) {
+        _invalidateDelivery();
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant GroupInfoScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.groupUpdates != widget.groupUpdates) {
+      unawaited(_groupSubscription?.cancel());
+      _subscribeToGroup();
+    }
+    if (oldWidget.chat != widget.chat ||
+        oldWidget.localPeerId != widget.localPeerId) {
+      _invalidateDelivery();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_groupSubscription?.cancel());
+    unawaited(_nameSubscription?.cancel());
+    super.dispose();
+  }
+
   Future<void> _addParticipants() async {
     final action = widget.onAddParticipantsPressed;
     if (action == null) return;
@@ -96,8 +252,22 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
     final strings = context.strings;
     final theme = Theme.of(context);
     final avatarSize = MediaQuery.sizeOf(context).width - 48;
+    final localPeerId = widget.localPeerId?.trim() ?? '';
+    final isLocalMember =
+        localPeerId.isNotEmpty &&
+        widget.chat.memberPeerIds.contains(localPeerId);
     final memberIds = widget.chat.memberPeerIds.toSet().toList(growable: false)
-      ..sort();
+      ..sort((left, right) {
+        final leftAdmin = widget.chat.adminPeerIds.contains(left);
+        final rightAdmin = widget.chat.adminPeerIds.contains(right);
+        if (leftAdmin != rightAdmin) return leftAdmin ? -1 : 1;
+        return widget.peerProfile
+            .readForPeer(left)
+            .preferredDisplayName
+            .compareTo(
+              widget.peerProfile.readForPeer(right).preferredDisplayName,
+            );
+      });
     return Scaffold(
       appBar: AppBar(title: Text(strings.groupInfo)),
       body: ListView(
@@ -110,7 +280,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
               avatarService: widget.avatarService,
               imagePath: widget.chat.avatarPath,
               size: avatarSize,
-              circular: false,
+              borderRadius: 22,
               imageFit: BoxFit.contain,
               fallbackSize: 112,
             ),
@@ -121,6 +291,17 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
             textAlign: TextAlign.center,
             style: theme.textTheme.headlineSmall?.copyWith(
               fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            isLocalMember
+                ? strings.groupMembershipActive
+                : strings.groupMembershipInactive,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: isLocalMember ? null : theme.colorScheme.error,
+              fontWeight: FontWeight.w600,
             ),
           ),
           const SizedBox(height: 28),
@@ -141,6 +322,42 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
               icon: Icons.call_outlined,
               title: strings.callNotifications,
               onTap: widget.onCallNotificationsPressed,
+            ),
+          ],
+          if (_canReadDelivery) ...[
+            const SizedBox(height: 16),
+            Builder(
+              builder: (context) {
+                final value = _delivery;
+                final count = value?.confirmed;
+                final total = value?.members ?? memberIds.length;
+                final known =
+                    count != null &&
+                    value != null &&
+                    value.version > 0 &&
+                    total == memberIds.length &&
+                    count >= 0 &&
+                    count <= total;
+                final complete = known && total > 0 && count == total;
+                return ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    Icons.key_outlined,
+                    color: complete ? Colors.green : theme.colorScheme.error,
+                  ),
+                  title: Text(strings.groupKeyDelivery),
+                  subtitle: Text(
+                    'v${value != null && value.version > 0 ? value.version : "—"} · ${known ? count : "?"}/$total',
+                  ),
+                  trailing: IconButton(
+                    tooltip: strings.groupKeyRotate,
+                    icon: const Icon(Icons.sync_lock),
+                    onPressed: _rotating || widget.onRotateKey == null
+                        ? null
+                        : _rotateKey,
+                  ),
+                );
+              },
             ),
           ],
           const SizedBox(height: 28),
@@ -198,10 +415,10 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
   }
 
   bool _canRemoveParticipant(String peerId) {
+    final localPeerId = widget.localPeerId?.trim() ?? '';
     return widget.canManageParticipants &&
         widget.onRemoveParticipantPressed != null &&
-        peerId != widget.localPeerId?.trim() &&
-        peerId != widget.chat.ownerPeerId?.trim();
+        widget.chat.canRemoveParticipant(localPeerId, peerId);
   }
 }
 

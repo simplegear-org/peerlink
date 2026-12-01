@@ -12,6 +12,8 @@ import '../../features/contacts/infrastructure/contacts_repository.dart';
 import 'contacts_controller.dart';
 
 class UiAppController {
+  Stream<String> get nameUpdatesStream =>
+      contactsRepository.displayNames.updatesStream;
   final ContactsRepository contactsRepository;
   final CallLogRepository callLogRepository;
   final ContactsController contactsController;
@@ -25,20 +27,7 @@ class UiAppController {
   });
 
   String contactNameFor(String? peerId) {
-    final normalizedPeerId = peerId?.trim() ?? '';
-    if (normalizedPeerId.isEmpty) {
-      return contactsRepository.displayName(peerId);
-    }
-    for (final contact in contactsController.contacts) {
-      if (contact.peerId == normalizedPeerId) {
-        final name = contact.name.trim();
-        if (name.isNotEmpty) {
-          return name;
-        }
-        break;
-      }
-    }
-    return contactsRepository.displayName(normalizedPeerId);
+    return contactsRepository.displayNames.displayNameFor(peerId);
   }
 
   Future<void> recordCall(CallState state) async {

@@ -36,24 +36,6 @@ class ChatReadStateService {
       return <Message>[];
     }
 
-    if (chat.messagesLoaded) {
-      var changed = false;
-      final marked = <Message>[];
-      for (var i = 0; i < chat.messages.length; i++) {
-        final message = chat.messages[i];
-        if (message.incoming && !message.isRead) {
-          chat.messages[i] = ChatMessageCopy.copy(message, isRead: true);
-          marked.add(chat.messages[i]);
-          changed = true;
-        }
-      }
-      if (changed) {
-        await persistLoadedChat(peerId);
-        notifyMessageUpdated(peerId);
-      }
-      return marked;
-    }
-
     final stored = await chatRepository.readStoredMessages(peerId);
     var changed = false;
     final marked = <Message>[];
@@ -69,8 +51,22 @@ class ChatReadStateService {
       return <Message>[];
     }
 
-    chatRepository.refreshSummaryFromMessages(chat, stored);
-    await chatRepository.writeStoredMessages(peerId, stored);
+    await chatRepository.upsertStoredMessages(peerId, marked);
+    if (chat.messagesLoaded) {
+      final markedIds = marked.map((message) => message.id).toSet();
+      for (var i = 0; i < chat.messages.length; i++) {
+        if (markedIds.contains(chat.messages[i].id)) {
+          chat.messages[i] = ChatMessageCopy.copy(
+            chat.messages[i],
+            isRead: true,
+          );
+        }
+      }
+    }
+    chatRepository.refreshSummaryFromMessages(
+      chat,
+      await chatRepository.readStoredMessages(peerId),
+    );
     await persistChatSummary(chat);
     notifyMessageUpdated(peerId);
     return marked;

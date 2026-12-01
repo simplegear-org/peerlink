@@ -11,6 +11,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 import '../localization/app_strings.dart';
+import 'avatar_image_decoder.dart';
 
 class AvatarCropScreen extends StatefulWidget {
   final Uint8List sourceBytes;
@@ -24,6 +25,7 @@ class AvatarCropScreen extends StatefulWidget {
 class _AvatarCropScreenState extends State<AvatarCropScreen> {
   ui.Image? _image;
   bool _busy = true;
+  bool _applying = false;
   String? _error;
 
   Matrix4? _transform;
@@ -38,9 +40,12 @@ class _AvatarCropScreenState extends State<AvatarCropScreen> {
 
   Future<void> _decodeImage() async {
     try {
-      final codec = await ui.instantiateImageCodec(widget.sourceBytes);
-      final frame = await codec.getNextFrame();
-      _image = frame.image;
+      final image = await AvatarImageDecoder.decode(widget.sourceBytes);
+      if (!mounted) {
+        image.dispose();
+        return;
+      }
+      _image = image;
     } catch (error) {
       _error = '$error';
     } finally {
@@ -50,6 +55,12 @@ class _AvatarCropScreenState extends State<AvatarCropScreen> {
         });
       }
     }
+  }
+
+  @override
+  void dispose() {
+    _image?.dispose();
+    super.dispose();
   }
 
   @override
@@ -159,7 +170,9 @@ class _AvatarCropScreenState extends State<AvatarCropScreen> {
                 child: SizedBox(
                   width: double.infinity,
                   child: FilledButton(
-                    onPressed: () => _applyCrop(image, cropSize),
+                    onPressed: _applying
+                        ? null
+                        : () => _applyCrop(image, cropSize),
                     child: Text(strings.apply),
                   ),
                 ),
@@ -189,34 +202,47 @@ class _AvatarCropScreenState extends State<AvatarCropScreen> {
   }
 
   Future<void> _applyCrop(ui.Image image, double cropSize) async {
-    final transform = _clampTransform(
-      _transform!,
-      image: image,
-      cropSize: cropSize,
-    );
-
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    const outSize = 320.0;
-    final outScale = outSize / cropSize;
-    final outTransform = Matrix4.identity()
-      ..scaleByDouble(outScale, outScale, 1, 1)
-      ..multiply(transform);
-
-    canvas.save();
-    canvas.transform(outTransform.storage);
-    canvas.drawImage(image, Offset.zero, Paint());
-    canvas.restore();
-
-    final rendered = await recorder.endRecording().toImage(
-      outSize.toInt(),
-      outSize.toInt(),
-    );
-    final bytes = await rendered.toByteData(format: ui.ImageByteFormat.png);
-    if (!mounted || bytes == null) {
-      return;
+    if (_applying || !mounted) return;
+    setState(() => _applying = true);
+    // Keep a separate image handle alive if the route is disposed mid-render.
+    final source = image.clone();
+    ui.Picture? picture;
+    ui.Image? rendered;
+    try {
+      final transform = _clampTransform(
+        _transform!,
+        image: source,
+        cropSize: cropSize,
+      );
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      const outSize = 320;
+      final outTransform = Matrix4.identity()
+        ..scaleByDouble(outSize / cropSize, outSize / cropSize, 1, 1)
+        ..multiply(transform);
+      canvas.transform(outTransform.storage);
+      canvas.drawImage(source, Offset.zero, Paint());
+      picture = recorder.endRecording();
+      rendered = await picture.toImage(outSize, outSize);
+      final bytes = await rendered.toByteData(format: ui.ImageByteFormat.png);
+      if (bytes == null) throw StateError('Avatar encoding failed');
+      if (mounted) {
+        Navigator.of(context).pop<Uint8List>(
+          bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(context.strings.imageLoadError)));
+      }
+    } finally {
+      rendered?.dispose();
+      picture?.dispose();
+      source.dispose();
+      if (mounted) setState(() => _applying = false);
     }
-    Navigator.of(context).pop<Uint8List>(bytes.buffer.asUint8List());
   }
 
   void _ensureInitialTransform({
@@ -353,14 +379,16 @@ class _AvatarCropOverlayPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final center = size.center(Offset.zero);
-    final radius = size.shortestSide / 2;
     final outerRect = Offset.zero & size;
+    final cropFrame = RRect.fromRectAndRadius(
+      outerRect.deflate(1),
+      const Radius.circular(22),
+    );
 
     final path = Path()
       ..fillType = PathFillType.evenOdd
       ..addRect(outerRect)
-      ..addOval(Rect.fromCircle(center: center, radius: radius));
+      ..addRRect(cropFrame);
 
     canvas.drawPath(
       path,
@@ -369,9 +397,8 @@ class _AvatarCropOverlayPainter extends CustomPainter {
         ..style = PaintingStyle.fill,
     );
 
-    canvas.drawCircle(
-      center,
-      radius,
+    canvas.drawRRect(
+      cropFrame,
       Paint()
         ..color = Colors.white
         ..style = PaintingStyle.stroke

@@ -7,6 +7,7 @@
 import 'package:flutter/services.dart';
 
 import 'package:peerlink/core/runtime/storage_service.dart';
+import 'package:peerlink/core/runtime/app_file_logger.dart';
 import 'package:peerlink/features/contacts/infrastructure/contacts_repository.dart';
 
 import 'access_policy_api.dart';
@@ -22,7 +23,7 @@ class PeerAccessControlService implements AccessPolicyApi {
     'peerlink/access_control/methods',
   );
 
-  final SecureStorageBox settingsBox;
+  final ApplicationStateBox settingsBox;
   final ContactsRepository contactsRepository;
 
   const PeerAccessControlService({
@@ -35,6 +36,13 @@ class PeerAccessControlService implements AccessPolicyApi {
       settingsBox: storage.getSettings(),
       contactsRepository: ContactsRepository(storage: storage),
     );
+  }
+
+  /// Sender comes from authenticated Reliable delivery, never APNs metadata.
+  Future<void> refreshBoundedIncomingPolicy(String peerId) async {
+    await settingsBox.refreshBoundedEntry(allowMessagesOnlyFromContactsKey);
+    await settingsBox.refreshBoundedEntry(blockedPeersKey);
+    await contactsRepository.storage.getContacts().refreshBoundedEntry(peerId);
   }
 
   @override
@@ -126,6 +134,53 @@ class PeerAccessControlService implements AccessPolicyApi {
     await _syncNativeBlockedPeers(peers);
   }
 
+  /// Background notification gates must observe foreground policy changes.
+  Future<bool> isBlockedPersistedBounded(String peerId) async {
+    final blocked = await settingsBox.readBoundedPath([blockedPeersKey]);
+    return blocked is List &&
+        blocked.any(
+          (item) => item == peerId || (item is Map && item['peerId'] == peerId),
+        );
+  }
+
+  /// Exact cached notification lookup must recheck current bounded policy too.
+  Future<bool> isIncomingNotificationDeniedBounded(
+    String peerId, {
+    required bool group,
+  }) async {
+    await refreshBoundedIncomingPolicy(peerId);
+    return evaluateIncoming(
+          peerId: peerId,
+          type: group
+              ? IncomingInteractionType.groupContent
+              : IncomingInteractionType.directMessage,
+        ) !=
+        IncomingInteractionDecision.allow;
+  }
+
+  /// Background notification gates must observe foreground policy changes.
+  Future<IncomingInteractionDecision> evaluateIncomingPersisted({
+    required String peerId,
+    required IncomingInteractionType type,
+  }) async {
+    final peer = peerId.trim();
+    if (peer.isEmpty) return IncomingInteractionDecision.allow;
+    final blocked = await settingsBox.readLatest(blockedPeersKey);
+    if (blocked is List && blocked.contains(peer)) {
+      return IncomingInteractionDecision.blockedPeer;
+    }
+    final raw = await settingsBox.readLatest(allowMessagesOnlyFromContactsKey);
+    final contactsOnly = raw is bool
+        ? raw
+        : raw?.toString().trim().toLowerCase() != 'false';
+    if (_requiresKnownContact(type) &&
+        contactsOnly &&
+        !await contactsRepository.containsPersisted(peer)) {
+      return IncomingInteractionDecision.contactsOnly;
+    }
+    return IncomingInteractionDecision.allow;
+  }
+
   @override
   IncomingInteractionDecision evaluateIncoming({
     required String peerId,
@@ -186,6 +241,7 @@ class PeerAccessControlService implements AccessPolicyApi {
       ]);
     } catch (_) {
       // Native sync is best-effort; Dart access checks remain authoritative.
+      AppFileLogger.log('Native access policy projection unavailable');
     }
   }
 }

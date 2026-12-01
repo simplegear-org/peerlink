@@ -3,6 +3,14 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:peerlink/ui/screens/call_screen_video_view.dart';
+import 'package:peerlink/ui/screens/call_screen_view.dart';
+import 'package:peerlink/core/calls/call_models.dart';
+import 'package:peerlink/core/node/node_capability_apis.dart';
+
+class _Calls implements CallsApi {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 class _Track implements MediaStreamTrack {
   _Track(this.id);
@@ -25,6 +33,33 @@ class _Stream implements MediaStream {
 }
 
 void main() {
+  testWidgets('near-ear projection hides remote video and all touch controls', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CallScreenContent(
+          calls: _Calls(),
+          state: CallState(
+            phase: CallPhase.active,
+            proximityNear: true,
+            remoteVideoEnabled: true,
+            remoteVideoActive: true,
+            remoteStream: _Stream(),
+          ),
+          contactName: 'Contact',
+          dataBytesListenable: null,
+          currentDataBytes: 0,
+          ringingPulse: 0,
+          mediaTopInset: 0,
+          mediaBottomInset: 0,
+        ),
+      ),
+    );
+    expect(find.byKey(const ValueKey('call-near-ear')), findsOneWidget);
+    expect(find.byType(VideoStreamView), findsNothing);
+    expect(find.byType(IconButton), findsNothing);
+  });
   testWidgets('binds a native remote stream without selecting its track', (
     tester,
   ) async {

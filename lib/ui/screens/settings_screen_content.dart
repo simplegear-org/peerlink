@@ -35,6 +35,7 @@ class SettingsScreenContent extends StatelessWidget {
   final Future<void> Function(bool value) onSetShareServersInPush;
   final Future<void> Function(bool value) onSetReceiveServersFromPush;
   final Future<void> Function(bool value) onSetAllowMessagesOnlyFromContacts;
+  final Future<void> Function(bool value)? onSetNotificationTextPreview;
   final Future<void> Function() onOpenBlockedUsers;
   final Future<void> Function() onOpenPushServers;
   final Future<void> Function() onOpenBootstrapServers;
@@ -71,6 +72,7 @@ class SettingsScreenContent extends StatelessWidget {
     required this.onSetShareServersInPush,
     required this.onSetReceiveServersFromPush,
     required this.onSetAllowMessagesOnlyFromContacts,
+    this.onSetNotificationTextPreview,
     required this.onOpenBlockedUsers,
     required this.onOpenPushServers,
     required this.onOpenBootstrapServers,
@@ -102,6 +104,7 @@ class SettingsScreenContent extends StatelessWidget {
           onShowAvatarActions: onShowAvatarActions,
         ),
         SettingsPrivacySection(
+          onSetNotificationTextPreview: onSetNotificationTextPreview,
           controller: controller,
           onSetAllowMessagesOnlyFromContacts:
               onSetAllowMessagesOnlyFromContacts,

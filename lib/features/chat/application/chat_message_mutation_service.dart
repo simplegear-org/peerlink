@@ -47,11 +47,19 @@ class ChatMessageMutationService {
   Future<void> deleteManagedMediaForMessage(Message? message) async {
     final path = message?.localFilePath;
     if (_storage.isManagedMediaPath(path)) {
-      await _storage.deleteMediaFile(path);
+      await _storage.deleteMediaFile(
+        path,
+        peerId: message!.peerId,
+        messageId: message.id,
+      );
     }
     final thumbnailPath = message?.thumbnailPath;
     if (_storage.isManagedMediaPath(thumbnailPath)) {
-      await _storage.deleteMediaFile(thumbnailPath);
+      await _storage.deleteMediaFile(
+        thumbnailPath,
+        peerId: message!.peerId,
+        messageId: message.id,
+      );
     }
   }
 
@@ -60,8 +68,9 @@ class ChatMessageMutationService {
     String messageId,
   ) async {
     final message = await findMessage(peerId, messageId);
-    await deleteManagedMediaForMessage(message);
-    return removeMessage(peerId, messageId);
+    final removed = await removeMessage(peerId, messageId);
+    if (removed) await deleteManagedMediaForMessage(message);
+    return removed;
   }
 
   Future<bool> removeMessageByAuthorWithMediaCleanup(
@@ -85,8 +94,9 @@ class ChatMessageMutationService {
       );
       return false;
     }
-    await deleteManagedMediaForMessage(message);
-    return removeMessage(peerId, messageId);
+    final removed = await removeMessage(peerId, messageId);
+    if (removed) await deleteManagedMediaForMessage(message);
+    return removed;
   }
 
   Future<void> replaceMessage(

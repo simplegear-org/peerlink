@@ -24,7 +24,7 @@ class TermsAcceptanceService {
   static const String termsVersionKey = 'peerlink.terms.version.v1';
   static const String termsAcceptedAtKey = 'peerlink.terms.accepted_at.v1';
 
-  final SecureStorageBox settingsBox;
+  final ApplicationStateBox settingsBox;
 
   const TermsAcceptanceService({required this.settingsBox});
 

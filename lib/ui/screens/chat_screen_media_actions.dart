@@ -6,12 +6,13 @@
 
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
+import '../../features/media/application/media_picker_access.dart';
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:saver_gallery/saver_gallery.dart';
 
 import '../../core/relay/relay_models.dart';
+import '../../core/relay/relay_transfer_status.dart';
 import '../../core/runtime/app_file_logger.dart';
 import '../../core/runtime/media_gallery_service.dart';
 import '../localization/app_strings.dart';
@@ -19,6 +20,7 @@ import 'package:peerlink/features/chat/domain/chat.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import '../state/chat_controller.dart';
 import '../widgets/message_file_availability_cache.dart';
+import '../widgets/local_media_scope.dart';
 import 'media_viewer_screen.dart';
 
 class ChatScreenMediaActions {
@@ -207,20 +209,40 @@ class ChatScreenMediaActions {
     required BuildContext context,
     required Message message,
   }) async {
-    final file = message.localFile;
-    if (file == null || !await file.exists()) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(context.strings.fileUnavailableOpen)),
-      );
-      return;
-    }
-    await SharePlus.instance.share(
-      ShareParams(
-        text: message.fileName ?? message.text,
-        files: [XFile(file.path)],
-      ),
+    final access = LocalMediaScope.maybeOf(context);
+    final lease = await LocalMediaScope.acquireShared(
+      context,
+      message.localFilePath,
     );
+    try {
+      final file = access == null
+          ? message.localFile
+          : lease == null
+          ? null
+          : File(lease.path);
+      if (file == null || !await file.exists()) {
+        if (!context.mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(context.strings.fileUnavailableOpen)),
+        );
+        return;
+      }
+      await SharePlus.instance.share(
+        ShareParams(
+          text: message.fileName ?? message.text,
+          files: [
+            XFile(
+              file.path,
+              mimeType: message.mimeType,
+              name: message.fileName,
+            ),
+          ],
+          fileNameOverrides: [message.fileName ?? message.text],
+        ),
+      );
+    } finally {
+      await lease?.release();
+    }
   }
 
   Future<void> saveMediaToGallery({
@@ -229,6 +251,7 @@ class ChatScreenMediaActions {
     required ChatController controller,
     required Message message,
   }) async {
+    final access = LocalMediaScope.maybeOf(context);
     final strings = context.strings;
     if (!Platform.isAndroid && !Platform.isIOS) {
       throw UnsupportedError('save to gallery unsupported on this platform');
@@ -260,21 +283,30 @@ class ChatScreenMediaActions {
     final fileName = activeMessage.fileName?.trim().isNotEmpty == true
         ? activeMessage.fileName!.trim()
         : '${activeMessage.id}.${activeMessage.fileExtension ?? 'bin'}';
-    if (Platform.isIOS) {
-      await _mediaGalleryService.saveMediaIfMissing(
-        filePath: file.path,
-        fileName: fileName,
-      );
-      return;
+    final lease = await access?.acquireMedia(file.path);
+    if (access != null && lease == null) {
+      throw StateError(strings.mediaUnavailable);
     }
-    final result = await SaverGallery.saveFile(
-      filePath: file.path,
-      fileName: fileName,
-      albumPath: 'Pictures/PeerLink',
-      skipIfExists: true,
-    );
-    if (!result.isSuccess) {
-      throw StateError(result.errorMessage ?? 'save failed');
+    final readable = lease?.path ?? file.path;
+    try {
+      if (Platform.isIOS) {
+        await _mediaGalleryService.saveMedia(
+          filePath: readable,
+          fileName: fileName,
+        );
+        return;
+      }
+      final result = await SaverGallery.saveFile(
+        filePath: readable,
+        fileName: fileName,
+        albumPath: 'Pictures/PeerLink',
+        skipIfExists: false,
+      );
+      if (!result.isSuccess) {
+        throw StateError(result.errorMessage ?? 'save failed');
+      }
+    } finally {
+      await lease?.release();
     }
   }
 
@@ -287,42 +319,98 @@ class ChatScreenMediaActions {
     Message? replyTo,
   }) async {
     final strings = context.strings;
-    final files = await FilePicker.pickFiles(type: FileType.media);
+    final List<PickedMediaFile> files;
+    final messenger = ScaffoldMessenger.of(context);
+    ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? preparing;
+    var preparingCount = 0;
+    var failedCount = 0;
+    String? firstError;
+    try {
+      files = await LocalMediaScope.pickerOf(context).pickMedia(
+        kind: MediaPickerKind.media,
+        maxBytes: maxFileSize,
+        onPreparingFile: (file) async {
+          preparingCount++;
+          if (!context.mounted) return;
+          try {
+            await controller.sendFile(
+              peerId,
+              fileName: file.name,
+              preparingFilePath: file.canonicalPath,
+              fileSizeBytes: file.size,
+              mimeType: _mimeTypeForFile(file.name, null),
+              replyTo: replyTo,
+            );
+          } catch (error) {
+            failedCount++;
+            firstError ??= strings.downloadError;
+            AppFileLogger.log(
+              '[chat_ui] enqueue media failed type=${error.runtimeType}',
+            );
+          }
+        },
+        onPreparationChanged: (active) {
+          if (!context.mounted) return;
+          if (active) {
+            preparing = messenger.showSnackBar(
+              SnackBar(
+                duration: const Duration(days: 1),
+                content: Row(
+                  children: [
+                    const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        strings.translateTransferStatus(
+                          RelayTransferStatus.outgoingPreparing,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          } else {
+            preparing?.close();
+          }
+        },
+      );
+    } on FormatException {
+      if (context.mounted) showPlaceholder(strings.fileTooLarge);
+      return;
+    } catch (_) {
+      AppFileLogger.log('[media] picker handoff failed');
+      if (context.mounted) showPlaceholder(strings.downloadError);
+      return;
+    } finally {
+      preparing?.close();
+    }
+    if (!context.mounted) return;
     if (files.isEmpty) {
       AppFileLogger.log('[chat_ui] media pick cancelled');
       return;
     }
     AppFileLogger.log('[chat_ui] media pick count=${files.length}');
 
-    var failedCount = 0;
-    String? firstError;
-    for (final file in files) {
+    for (final file in preparingCount == 0 ? files : <PickedMediaFile>[]) {
       final path = file.path;
-      if (path == null || path.isEmpty || file.name.isEmpty) {
-        AppFileLogger.log(
-          '[chat_ui] media skip missing path name=${file.name}',
-        );
+      if (path.isEmpty || file.name.isEmpty) {
+        AppFileLogger.log('[chat_ui] media skip missing source');
         continue;
       }
       final fileSize = await file.length();
-      if (fileSize == null) {
-        AppFileLogger.log(
-          '[chat_ui] media skip unknown size file=${file.name}',
-        );
-        continue;
-      }
       if (fileSize > maxFileSize) {
-        AppFileLogger.log(
-          '[chat_ui] media skip too large file=${file.name} size=$fileSize',
-        );
+        AppFileLogger.log('[chat_ui] media rejected by size policy');
         showPlaceholder(strings.fileTooLarge);
         continue;
       }
 
       try {
-        AppFileLogger.log(
-          '[chat_ui] media enqueue file=${file.name} size=$fileSize',
-        );
+        AppFileLogger.log('[chat_ui] media enqueue size=$fileSize');
         await controller.sendFile(
           peerId,
           fileName: file.name,
@@ -335,7 +423,7 @@ class ChatScreenMediaActions {
         failedCount += 1;
         firstError ??= error.toString();
         AppFileLogger.log(
-          '[chat_ui] enqueue media failed file=${file.name}: $error',
+          '[chat_ui] enqueue media failed type=${error.runtimeType}',
         );
       }
     }

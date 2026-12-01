@@ -57,6 +57,7 @@ class AppStrings implements SettingsServerStatusStrings {
   }
 
   String get contacts => _text('contacts');
+  String get notificationTextPreview => _text('notificationTextPreview');
   String get chats => _text('chats');
   String get calls => _text('calls');
   String get settings => _text('settings');
@@ -69,15 +70,35 @@ class AppStrings implements SettingsServerStatusStrings {
   String get paste => _text('paste');
   String get close => _text('close');
   String get retry => _text('retry');
+  String get storageMigrationTitle => _text('storageMigrationTitle');
+  String get storageMigrationDescription =>
+      _text('storageMigrationDescription');
+  String get storageMigrationKeepOpen => _text('storageMigrationKeepOpen');
+  String get storageMigrationFailure => _text('storageMigrationFailure');
+  String storageMigrationStage(String stage) =>
+      _text('storageMigrationStage_$stage');
+  String storageMigrationItems(int done, int total) =>
+      _format('storageMigrationItems', {'done': done, 'total': total});
+  String storageMigrationFiles(int done, int total, int remaining) => _format(
+    'storageMigrationFiles',
+    {'done': done, 'total': total, 'remaining': remaining},
+  );
+  String storageMigrationBytes(int done, int total) =>
+      _format('storageMigrationBytes', {'done': done, 'total': total});
   String get approve => _text('approve');
   String get reject => _text('reject');
   String get name => _text('name');
+  String get username => _text('username');
   String get peerlinkName => _text('peerlinkName');
   String get peerlinkNameHint => _text('peerlinkNameHint');
   String get profileAbout => _text('profileAbout');
   String get profileAboutHint => _text('profileAboutHint');
   String get peerProfile => _text('peerProfile');
   String get groupInfo => _text('groupInfo');
+  String get groupKeyDelivery => _text('groupKeyDelivery');
+  String get groupKeyRotate => _text('groupKeyRotate');
+  String get groupKeyRotateConfirm => _text('groupKeyRotateConfirm');
+  String get groupKeyRotateFailed => _text('groupKeyRotateFailed');
   String get groupOwner => _text('groupOwner');
   String get groupAdmin => _text('groupAdmin');
   String get aboutUser => _text('aboutUser');
@@ -626,8 +647,11 @@ class AppStrings implements SettingsServerStatusStrings {
   String get file => _text('file');
   String get message => _text('message');
   String groupMembers(int count) => _format('groupMembers', {'count': count});
+  String get groupMembershipActive => _text('groupMembershipActive');
+  String get groupMembershipInactive => _text('groupMembershipInactive');
   String get addParticipants => _text('addParticipants');
   String get removeParticipants => _text('removeParticipants');
+  String get administrators => _text('administrators');
   String get renameChat => _text('renameChat');
   String get addAvatar => _text('addAvatar');
   String get deleteDialog => _text('deleteDialog');
@@ -720,6 +744,7 @@ class AppStrings implements SettingsServerStatusStrings {
   String get firstMessages => _text('firstMessages');
   String get mediaStillLoading => _text('mediaStillLoading');
   String get mediaUnavailable => _text('mediaUnavailable');
+  String get relayFileExpired => _text('relayFileExpired');
   String get fileUnavailableOpen => _text('fileUnavailableOpen');
   String get fileTooLarge => _text('fileTooLarge');
   String get clipboardEmpty => _text('clipboardEmpty');
@@ -777,6 +802,8 @@ class AppStrings implements SettingsServerStatusStrings {
         return relayFetching;
       case RelayTransferStatus.incomingDownloading:
         return downloadInProgress;
+      case RelayTransferStatus.incomingDeferred:
+        return _text('tapToDownload');
       case RelayTransferStatus.incomingDecrypting:
         return decryptingMedia;
       case RelayTransferStatus.incomingSaving:
@@ -793,6 +820,8 @@ class AppStrings implements SettingsServerStatusStrings {
         return messageUpdateError;
       case RelayTransferStatus.fileUnavailable:
         return mediaUnavailable;
+      case RelayTransferStatus.relayExpired:
+        return relayFileExpired;
       case RelayTransferStatus.notGroupMember:
         return notGroupMember;
       case RelayTransferStatus.noParticipants:

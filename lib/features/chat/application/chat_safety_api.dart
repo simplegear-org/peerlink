@@ -16,6 +16,8 @@ abstract interface class ChatSafetyApi {
 
   bool isChatVisible(Chat chat);
 
+  bool isMessageVisible(Chat chat, Message message);
+
   List<Message> visibleMessages(Chat chat);
 
   Message? visiblePreview(Chat chat);
@@ -54,6 +56,10 @@ final class ChatControllerSafetyApi implements ChatSafetyApi {
 
   @override
   bool isChatVisible(Chat chat) => _safetyService.isChatVisible(chat);
+
+  @override
+  bool isMessageVisible(Chat chat, Message message) =>
+      _safetyService.isMessageVisible(chat, message);
 
   @override
   List<Message> visibleMessages(Chat chat) =>

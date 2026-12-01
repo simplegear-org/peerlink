@@ -93,7 +93,7 @@ class ChatForwardService {
     }
 
     final fileName = message.fileName ?? message.text;
-    var filePath = message.localFilePath?.trim();
+    var filePath = await ensureLocalMedia(message);
     if (filePath != null && filePath.isEmpty) {
       filePath = null;
     }

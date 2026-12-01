@@ -13,6 +13,12 @@ import '../domain/message.dart';
 import 'chat_database.dart';
 import 'chat_summary_store.dart';
 
+enum BoundedDeliveredMessageFailure {
+  ledgerMissing,
+  messageMissing,
+  otherConversation,
+}
+
 class ChatRepository {
   final StorageService storage;
   final Chat Function(String peerId, {String? fallbackName}) ensureChat;
@@ -20,6 +26,7 @@ class ChatRepository {
   final bool Function(Message message) isInitialUnreadAnchor;
   final ChatMessageStore _messageStore;
   final ChatSummaryStore _summaryStore;
+  bool _firstPersistenceTimed = false;
 
   ChatRepository({
     required this.storage,
@@ -59,6 +66,81 @@ class ChatRepository {
     final raw = await _messageStore.read(peerId);
     return raw.map(Message.fromJson).toList(growable: true);
   }
+
+  Future<Message?> findBoundedMessage(
+    String peerId,
+    String messageId,
+    int maxBytes,
+  ) => ChatDatabaseService.runWithRecovery((db) async {
+    final json = await db.getBoundedMessage(peerId, messageId, maxBytes);
+    return json == null ? null : Message.fromJson(json);
+  }, operation: 'boundedMessage');
+
+  /// An APNs lookup may only project a durably claimed Reliable delivery.
+  /// Read both proofs in one transaction; never claim a ledger entry here.
+  Future<Message?> findBoundedDeliveredMessage(
+    String peerId,
+    String messageId,
+    int maxBytes, {
+    void Function(BoundedDeliveredMessageFailure)? onUnavailable,
+  }) => ChatDatabaseService.runWithRecovery(
+    (db) => db.transaction(() async {
+      if (!await db.containsDeliveredEnvelope(messageId)) {
+        onUnavailable?.call(BoundedDeliveredMessageFailure.ledgerMissing);
+        return null;
+      }
+      final json = await db.getBoundedMessage(peerId, messageId, maxBytes);
+      if (json == null) {
+        final wrongScope = await db.messageIdBelongsToAnotherConversation(
+          messageId,
+          peerId,
+        );
+        onUnavailable?.call(
+          wrongScope
+              ? BoundedDeliveredMessageFailure.otherConversation
+              : BoundedDeliveredMessageFailure.messageMissing,
+        );
+      }
+      return json == null ? null : Message.fromJson(json);
+    }),
+    operation: 'boundedNotificationMessage',
+  );
+
+  /// Preserve existing payload on duplicate delivery and rebuild only the last
+  /// message projection. Canonical summary writes recompute durable unread.
+  Future<void> appendBoundedMessage(
+    String peerId,
+    Message message,
+    int maxBytes,
+  ) => ChatDatabaseService.runWithRecovery((db) async {
+    await db.transaction(() async {
+      if (await db.getBoundedMessage(peerId, message.id, maxBytes) == null) {
+        await db.upsertMessage(message.toPersistentJson());
+      }
+    });
+    final chat = ensureChat(peerId);
+    final last = await db.getBoundedMessage(peerId, null, maxBytes);
+    chat.previewMessage = last == null ? null : Message.fromJson(last);
+    await persistChatSummary(chat);
+  }, operation: 'boundedAppend');
+
+  Future<void> replaceBoundedMessage(
+    String peerId,
+    String messageId,
+    int maxBytes,
+    Message Function(Message) transform,
+  ) => ChatDatabaseService.runWithRecovery((db) async {
+    await db.transaction(() async {
+      final json = await db.getBoundedMessage(peerId, messageId, maxBytes);
+      if (json == null) throw StateError('Receipt target unavailable');
+      final current = Message.fromJson(json);
+      await db.upsertMessage(transform(current).toPersistentJson());
+    });
+    final chat = ensureChat(peerId);
+    final last = await db.getBoundedMessage(peerId, null, maxBytes);
+    chat.previewMessage = last == null ? null : Message.fromJson(last);
+    await persistChatSummary(chat);
+  }, operation: 'boundedReplace');
 
   Future<void> writeStoredMessages(
     String peerId,
@@ -129,29 +211,29 @@ class ChatRepository {
   }
 
   Future<void> persistLoadedChat(Chat chat) async {
-    refreshSummaryFromMessages(chat, chat.messages);
-    await persistChatSummary(chat);
     await _persistLoadedMessages(chat);
+    await _refreshSummaryFromStorage(chat);
+    await persistChatSummary(chat);
   }
 
   Future<void> appendMessage(String peerId, Message message) async {
     final chat = ensureChat(peerId);
-    if (chat.messagesLoaded) {
+    await upsertStoredMessages(peerId, <Message>[message]);
+    if (chat.messagesLoaded &&
+        !chat.messages.any((item) => item.id == message.id)) {
       chat.messages.add(message);
-      refreshSummaryFromMessages(chat, chat.messages);
-      await persistChatSummary(chat);
-      await upsertStoredMessages(peerId, <Message>[message]);
+    }
+    await _refreshSummaryFromStorage(chat);
+    await persistChatSummary(chat);
+    _logFirstMessagePersisted();
+  }
+
+  void _logFirstMessagePersisted() {
+    if (_firstPersistenceTimed) {
       return;
     }
-
-    final stored = await readStoredMessages(peerId);
-    stored.add(message);
-    await writeStoredMessages(peerId, stored);
-    chat.previewMessage = message;
-    if (message.incoming && !message.isRead) {
-      chat.unreadCount += 1;
-    }
-    await persistChatSummary(chat);
+    _firstPersistenceTimed = true;
+    AppFileLogger.log('[background_sync_timing] first_message_persisted');
   }
 
   Future<bool> removeMessage(
@@ -337,11 +419,9 @@ class ChatRepository {
   }
 
   Future<void> _persistLoadedMessages(Chat chat) async {
-    if (chat.hasMoreMessages) {
-      await upsertStoredMessages(chat.peerId, chat.messages);
-      return;
-    }
-    await writeStoredMessages(chat.peerId, chat.messages);
+    // Deletions use explicit APIs. A loaded window is never a storage snapshot:
+    // a headless writer can have appended messages since that window was read.
+    await upsertStoredMessages(chat.peerId, chat.messages);
   }
 
   Future<void> _refreshSummaryAfterMutation(Chat chat) async {

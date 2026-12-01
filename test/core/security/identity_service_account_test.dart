@@ -9,6 +9,23 @@ import 'package:peerlink/core/security/session_manager.dart';
 import 'package:peerlink/core/security/signature_service.dart';
 
 void main() {
+  test('initialization progress restores the same durable identity', () async {
+    final store = _MemoryIdentityKeyStore();
+    final first = IdentityService(keyStore: store);
+    await first.initialize(fcmToken: 'test-token');
+    final restored = IdentityService(keyStore: store);
+    final stages = <IdentityInitializationStage>[];
+    await restored.initialize(
+      fcmToken: 'test-token',
+      onInitializationStage: stages.add,
+    );
+    expect(stages, IdentityInitializationStage.values);
+    expect(restored.nodeId, first.nodeId);
+    expect(restored.accountId, first.accountId);
+    expect(restored.identityBundleV3Json, first.identityBundleV3Json);
+    expect(restored.endpointId, first.endpointId);
+  });
+
   test('initialize creates account identity with current device', () async {
     final store = _MemoryIdentityKeyStore();
     final identity = IdentityService(keyStore: store);

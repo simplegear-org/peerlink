@@ -11,6 +11,17 @@ import '../messaging/reliable_messaging_service.dart';
 import '../relay/relay_models.dart';
 
 class NodeFacadeMessagingDelegate {
+  Future<List<Map<String, dynamic>>> issueRelayGroupAdminDelegations({
+    required String groupId,
+    required String ownerPeerId,
+    required List<String> adminPeerIds,
+    required int delegationVersion,
+  }) => _chat.issueGroupAdminDelegations(
+    groupId: groupId,
+    ownerPeerId: ownerPeerId,
+    adminPeerIds: adminPeerIds,
+    delegationVersion: delegationVersion,
+  );
   NodeFacadeMessagingDelegate(this._chat);
 
   final ChatService _chat;
@@ -55,11 +66,23 @@ class NodeFacadeMessagingDelegate {
     required String groupId,
     required String ownerPeerId,
     required List<String> memberPeerIds,
+    int? delegationVersion,
+    List<String> adminPeerIds = const <String>[],
+    String? memberAction,
+    List<String> changedPeerIds = const <String>[],
+    Map<String, dynamic>? adminDelegation,
+    bool requireConfirmation = false,
   }) {
     return _chat.updateGroupMembers(
       groupId: groupId,
       ownerPeerId: ownerPeerId,
       memberPeerIds: memberPeerIds,
+      delegationVersion: delegationVersion,
+      adminPeerIds: adminPeerIds,
+      memberAction: memberAction,
+      changedPeerIds: changedPeerIds,
+      adminDelegation: adminDelegation,
+      requireConfirmation: requireConfirmation,
     );
   }
 

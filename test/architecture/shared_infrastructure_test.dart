@@ -33,6 +33,7 @@ const _platformPackages = [
 
 const _approvedPlatformImports = {
   'package:firebase_messaging/firebase_messaging.dart': [
+    'lib/app/background/android_fcm_background_handler.dart',
     'lib/core/firebase/firebase_messaging_service.dart',
     'lib/core/firebase/firebase_push_inbound_service.dart',
     'lib/core/firebase/firebase_push_log_formatter.dart',
@@ -43,7 +44,7 @@ const _approvedPlatformImports = {
   ],
   'package:flutter_secure_storage/flutter_secure_storage.dart': [
     'lib/core/runtime/secure_storage_platform_options.dart',
-    'lib/core/runtime/secure_storage_wrapper.dart',
+    'lib/core/security/secret_store.dart',
   ],
   'package:flutter_webrtc/flutter_webrtc.dart': [
     'lib/core/calls/audio_call_peer.dart',
@@ -81,9 +82,16 @@ const _approvedPlatformImports = {
     'lib/core/calls/call_remote_receiver_owner_native.dart',
   ],
   'package:http/http.dart': [
+    'lib/app/composition/ios_nse_real_workload_composition.dart',
+    'lib/core/relay/bounded_relay_http_transport.dart',
     'lib/core/relay/http_relay_client.dart',
+    'lib/core/relay/relay_http_blob_api.dart',
     'lib/core/relay/relay_http_transport.dart',
     'lib/core/relay/relay_http_types.dart',
+  ],
+  // Request-local abort/stream budget adapter; never a second Relay owner.
+  'package:http/io_client.dart': [
+    'lib/core/relay/bounded_relay_http_transport.dart',
   ],
   'package:web_socket_channel/io.dart': [
     'lib/core/signaling/bootstrap_signaling_service.dart',

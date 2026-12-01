@@ -7,6 +7,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../runtime/structured_diagnostic.dart';
+
 class RelayBlobNotFoundException implements Exception {
   final String blobId;
   final String details;
@@ -18,7 +20,9 @@ class RelayBlobNotFoundException implements Exception {
       'RelayBlobNotFoundException(blobId=$blobId, details=$details)';
 }
 
-class RelayUnavailableException implements Exception {
+class RelayUnavailableException implements Exception, DiagnosticFailure {
+  @override
+  DiagnosticReason get diagnosticReason => DiagnosticReason.relayUnavailable;
   static const String notConfigured = 'no message relay servers configured';
   static const String unavailable = 'message relay servers unavailable';
 
@@ -187,13 +191,69 @@ class RelayFetchedEnvelope {
 }
 
 class RelayWriteReceipt {
-  final List<String> serverUrls;
+  const RelayWriteReceipt({
+    required this.objectId,
+    required this.attemptedRelayIds,
+    required this.successfulRelayIds,
+    required this.failedRelayReasons,
+    required this.requiredSuccessCount,
+    required this.quorumSatisfied,
+    required this.completedAt,
+  });
 
-  const RelayWriteReceipt({required this.serverUrls});
+  final String objectId;
+  final List<String> attemptedRelayIds;
+  final List<String> successfulRelayIds;
+  final Map<String, String> failedRelayReasons;
+  final int requiredSuccessCount;
+  final bool quorumSatisfied;
+  final DateTime completedAt;
 
-  static const empty = RelayWriteReceipt(serverUrls: <String>[]);
+  /// Compatibility alias. Downstream hints must use only successful replicas.
+  List<String> get serverUrls => successfulRelayIds;
 
-  bool get isEmpty => serverUrls.isEmpty;
+  static final empty = RelayWriteReceipt(
+    objectId: '',
+    attemptedRelayIds: const <String>[],
+    successfulRelayIds: const <String>[],
+    failedRelayReasons: const <String, String>{},
+    requiredSuccessCount: 1,
+    quorumSatisfied: false,
+    completedAt: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+  );
+
+  bool get isEmpty => successfulRelayIds.isEmpty;
+}
+
+class RelayWriteException implements Exception, DiagnosticFailure {
+  @override
+  DiagnosticReason get diagnosticReason => DiagnosticReason.quorumNotReached;
+  const RelayWriteException(this.receipt);
+
+  final RelayWriteReceipt receipt;
+
+  @override
+  String toString() =>
+      'RelayWriteException(objectId=${receipt.objectId}, '
+      'success=${receipt.successfulRelayIds.length}/${receipt.requiredSuccessCount})';
+}
+
+/// The relay no longer recognizes the exact owner-signed administrator token.
+class RelayAdminDelegationRejected extends RelayWriteException {
+  const RelayAdminDelegationRejected(super.receipt);
+  @override
+  DiagnosticReason get diagnosticReason =>
+      DiagnosticReason.groupAdminDelegationRejected;
+}
+
+/// A quorum explicitly rejected the signed group sender or recipient set.
+class RelayGroupMembershipRejected extends RelayWriteException {
+  const RelayGroupMembershipRejected.sender(super.receipt)
+    : diagnosticReason = DiagnosticReason.groupSenderNotMember;
+  const RelayGroupMembershipRejected.recipient(super.receipt)
+    : diagnosticReason = DiagnosticReason.groupRecipientNotMember;
+  @override
+  final DiagnosticReason diagnosticReason;
 }
 
 class RelayAckReceipt {
@@ -296,6 +356,11 @@ class RelayGroupMembersUpdateEnvelope {
   final int ttlSeconds;
   final Uint8List signature;
   final Uint8List senderSigningPublicKey;
+  final String? memberAction;
+  final List<String> changedPeerIds;
+  final int? delegationVersion;
+  final Map<String, dynamic>? adminDelegation;
+  final List<Map<String, dynamic>> adminDelegations;
 
   RelayGroupMembersUpdateEnvelope({
     required this.id,
@@ -307,6 +372,11 @@ class RelayGroupMembersUpdateEnvelope {
     required this.ttlSeconds,
     required this.signature,
     required this.senderSigningPublicKey,
+    this.memberAction,
+    this.changedPeerIds = const <String>[],
+    this.delegationVersion,
+    this.adminDelegation,
+    this.adminDelegations = const <Map<String, dynamic>>[],
   });
 
   Map<String, dynamic> toJson() => {
@@ -319,5 +389,10 @@ class RelayGroupMembersUpdateEnvelope {
     'ttl': ttlSeconds,
     'sig': base64Encode(signature),
     'signingPub': base64Encode(senderSigningPublicKey),
+    if (memberAction != null) 'memberAction': memberAction,
+    if (changedPeerIds.isNotEmpty) 'changedPeerIds': changedPeerIds,
+    if (delegationVersion != null) 'delegationVersion': delegationVersion,
+    if (adminDelegation != null) 'adminDelegation': adminDelegation,
+    if (delegationVersion != null) 'adminDelegations': adminDelegations,
   };
 }

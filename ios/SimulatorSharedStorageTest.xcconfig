@@ -1,0 +1,6 @@
+// Synthetic acceptance only. Pass both production and simulator Dart defines.
+// Native code rejects device and non-Debug compilation; packaging rejects release.
+#include "ProductionSharedStorage.xcconfig"
+PEERLINK_SIMULATOR_STORAGE_TEST = YES
+PEERLINK_SIMULATOR_DEBUG_Debug = DEBUG
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(PEERLINK_SIMULATOR_DEBUG_$(CONFIGURATION)) PEERLINK_PRODUCTION_SHARED_STORAGE PEERLINK_SIMULATOR_STORAGE_TEST

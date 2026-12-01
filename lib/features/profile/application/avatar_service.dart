@@ -8,6 +8,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:peerlink/core/runtime/app_file_logger.dart';
+import 'package:peerlink/core/relay/relay_models.dart';
 
 import 'package:peerlink/core/messaging/reliable_messaging_service.dart';
 import 'package:peerlink/core/runtime/storage_service.dart';
@@ -21,6 +23,7 @@ class AvatarService implements ProfileAvatarInboundHandler {
   static const String _localAvatarPathKey = 'local_avatar_path_v1';
   static const String _localAvatarUpdatedAtKey =
       'local_avatar_updated_at_ms_v1';
+  static const String _localAvatarRevisionKey = 'local_avatar_revision_v1';
   static const String _localAvatarBytesB64Key = 'local_avatar_bytes_b64_v1';
   static const String _localAvatarMimeTypeKey = 'local_avatar_mime_type_v1';
   static const int _maxAvatarBytes = 1024 * 1024;
@@ -29,8 +32,12 @@ class AvatarService implements ProfileAvatarInboundHandler {
   final StorageService storage;
   final ChatSummaryStore chatSummaryStore;
   final ContactProfileApi contacts;
+  final Future<String?> Function(String peerId) restoreCachedAvatar;
   final StreamController<String> _updatesController =
       StreamController<String>.broadcast();
+  Future<void> _mutation = Future<void>.value();
+  bool _disposed = false;
+  int _pendingMutations = 0;
   final Map<String, _AvatarRecord> _peerAvatars = <String, _AvatarRecord>{};
 
   AvatarService({
@@ -38,14 +45,63 @@ class AvatarService implements ProfileAvatarInboundHandler {
     required this.storage,
     required this.chatSummaryStore,
     required this.contacts,
+    required this.restoreCachedAvatar,
+    bool bootstrapSync = true,
   }) {
     _loadFromStorage();
-    unawaited(_bootstrapSync());
+    if (bootstrapSync) {
+      unawaited(
+        _bootstrapSync().catchError((Object error) {
+          AppFileLogger.log('[profile] avatar bootstrap failed');
+        }),
+      );
+    }
   }
+
+  Future<void> _serialize(Future<void> Function() action) {
+    if (_disposed) return Future.error(StateError('Avatar owner disposed'));
+    if (_pendingMutations >= 32) {
+      return Future.error(StateError('Avatar mutation queue limit reached'));
+    }
+    _pendingMutations++;
+    final next = _mutation.then((_) => action()).whenComplete(() {
+      _pendingMutations--;
+    });
+    _mutation = next.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stack) {
+        AppFileLogger.log('[profile] avatar mutation failed');
+      },
+    );
+    return next;
+  }
+
+  Future<void> setLocalAvatar(
+    Uint8List bytes, {
+    String mimeType = 'image/png',
+  }) {
+    if (bytes.length > _maxAvatarBytes) {
+      return Future.error(StateError('Avatar image is too large'));
+    }
+    return _serialize(() => _setLocalAvatar(bytes, mimeType: mimeType));
+  }
+
+  Future<void> clearLocalAvatar() => _serialize(_clearLocalAvatar);
+  @override
+  Future<void> handleIncomingAvatarAnnouncement(
+    String sender,
+    String payload,
+  ) => _serialize(() => _handleIncomingAvatarAnnouncement(sender, payload));
+  @override
+  Future<void> handleIncomingAvatarRemoval(String sender, String payload) =>
+      _serialize(() => _handleIncomingAvatarRemoval(sender, payload));
 
   Stream<String> get updatesStream => _updatesController.stream;
 
-  String? avatarPathForPeer(String peerId) => _peerAvatars[peerId]?.path;
+  String? avatarPathForPeer(String peerId) {
+    final path = _peerAvatars[peerId]?.path.trim();
+    return path?.isNotEmpty == true ? path : null;
+  }
 
   List<String> activeManagedAvatarPaths() {
     return _peerAvatars.values
@@ -54,28 +110,37 @@ class AvatarService implements ProfileAvatarInboundHandler {
         .toList(growable: false);
   }
 
-  Future<void> clearAllAvatarMedia() async {
+  Future<void> clearAllAvatarMedia() => _serialize(_clearAllAvatarMedia);
+
+  Future<void> _clearAllAvatarMedia() async {
     final settings = storage.getSettings();
     final entries = List<MapEntry<String, _AvatarRecord>>.from(
       _peerAvatars.entries,
     );
+    await settings.updateAll((box) {
+      for (final key in [
+        _localAvatarPathKey,
+        _localAvatarUpdatedAtKey,
+        _localAvatarRevisionKey,
+        _localAvatarBytesB64Key,
+        _localAvatarMimeTypeKey,
+        _settingsKey,
+      ]) {
+        box.remove(key);
+      }
+    });
+    _peerAvatars.clear();
     for (final entry in entries) {
       if (storage.isManagedMediaPath(entry.value.path)) {
-        await storage.deleteMediaFile(entry.value.path);
+        await _retireAvatar(entry.key, entry.value);
       }
     }
-    _peerAvatars.clear();
-    await settings.delete(_localAvatarPathKey);
-    await settings.delete(_localAvatarUpdatedAtKey);
-    await settings.delete(_localAvatarBytesB64Key);
-    await settings.delete(_localAvatarMimeTypeKey);
-    await settings.delete(_settingsKey);
     _updatesController.add(transport.peerId);
   }
 
   String? get localAvatarPath => avatarPathForPeer(transport.peerId);
 
-  Future<void> setLocalAvatar(
+  Future<void> _setLocalAvatar(
     Uint8List bytes, {
     String mimeType = 'image/png',
   }) async {
@@ -86,7 +151,12 @@ class AvatarService implements ProfileAvatarInboundHandler {
       throw StateError('Avatar image is too large (${bytes.length} bytes)');
     }
 
-    final updatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final previousRecord = _peerAvatars[transport.peerId];
+    final previousVersion = previousRecord?.updatedAtMs ?? 0;
+    final previousRevision = previousRecord?.revision ?? 0;
+    final updatedAtMs = now > previousVersion ? now : previousVersion + 1;
+    final avatarRevision = previousRevision + 1;
     final path = await storage.saveMediaBytes(
       peerId: '_avatars',
       messageId: '${transport.peerId}_$updatedAtMs',
@@ -97,49 +167,56 @@ class AvatarService implements ProfileAvatarInboundHandler {
       throw StateError('Failed to save avatar image');
     }
 
-    final previous = _peerAvatars[transport.peerId];
-    if (previous != null && previous.path.isNotEmpty && previous.path != path) {
-      await storage.deleteMediaFile(previous.path);
-    }
-
-    _peerAvatars[transport.peerId] = _AvatarRecord(
-      path: path,
-      updatedAtMs: updatedAtMs,
+    await _commitAvatar(
+      transport.peerId,
+      _AvatarRecord(
+        path: path,
+        updatedAtMs: updatedAtMs,
+        revision: avatarRevision,
+        mimeType: mimeType,
+      ),
     );
-    final settings = storage.getSettings();
-    await settings.put(_localAvatarBytesB64Key, base64Encode(bytes));
-    await settings.put(_localAvatarMimeTypeKey, mimeType);
-    await _persist();
     _updatesController.add(transport.peerId);
 
     await broadcastLocalAvatarToKnownPeers(
       mimeType: mimeType,
       bytes: bytes,
       updatedAtMs: updatedAtMs,
+      avatarRevision: avatarRevision,
     );
   }
 
-  Future<void> clearLocalAvatar() async {
+  Future<void> _clearLocalAvatar() async {
     final current = _peerAvatars[transport.peerId];
     if (current == null) {
       return;
     }
-    if (current.path.isNotEmpty) {
-      await storage.deleteMediaFile(current.path);
-    }
-    _peerAvatars.remove(transport.peerId);
-    final settings = storage.getSettings();
-    await settings.delete(_localAvatarBytesB64Key);
-    await settings.delete(_localAvatarMimeTypeKey);
-    await _persist();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final updatedAtMs = now > current.updatedAtMs
+        ? now
+        : current.updatedAtMs + 1;
+    final avatarRevision = current.revision + 1;
+    await _commitAvatar(
+      transport.peerId,
+      _AvatarRecord(
+        path: '',
+        updatedAtMs: updatedAtMs,
+        revision: avatarRevision,
+        mimeType: current.mimeType,
+      ),
+    );
     _updatesController.add(transport.peerId);
-    await _broadcastLocalAvatarRemoval();
+    await _broadcastLocalAvatarRemoval(
+      updatedAtMs: updatedAtMs,
+      avatarRevision: avatarRevision,
+    );
   }
 
   Future<void> broadcastLocalAvatarToKnownPeers({
     required String mimeType,
     required Uint8List bytes,
     required int updatedAtMs,
+    required int avatarRevision,
   }) async {
     final recipients = await _knownPeerIds();
     await _announceLocalAvatarToRecipients(
@@ -147,6 +224,7 @@ class AvatarService implements ProfileAvatarInboundHandler {
       bytes: bytes,
       mimeType: mimeType,
       updatedAtMs: updatedAtMs,
+      avatarRevision: avatarRevision,
     );
   }
 
@@ -155,28 +233,27 @@ class AvatarService implements ProfileAvatarInboundHandler {
     final recipient = peerId.trim();
     if (recipient.isEmpty || recipient == transport.peerId) return;
     final local = _peerAvatars[transport.peerId];
-    final encoded =
-        storage.getSettings().get(_localAvatarBytesB64Key) as String?;
+    final avatarBytes = await _readLocalAvatarBytes();
     final mimeType =
         (storage.getSettings().get(_localAvatarMimeTypeKey) as String?) ??
         'image/png';
-    if (local == null || encoded == null || encoded.isEmpty) return;
+    if (local == null || avatarBytes == null) return;
     try {
-      final bytes = base64Decode(encoded);
+      final bytes = avatarBytes;
       if (bytes.isEmpty || bytes.length > _maxAvatarBytes) return;
       await _announceLocalAvatarToRecipients(
         recipients: <String>[recipient],
         bytes: bytes,
         mimeType: mimeType,
         updatedAtMs: local.updatedAtMs,
+        avatarRevision: local.revision,
       );
     } catch (_) {
       // Profile sync remains best effort.
     }
   }
 
-  @override
-  Future<void> handleIncomingAvatarAnnouncement(
+  Future<void> _handleIncomingAvatarAnnouncement(
     String senderPeerId,
     String payloadRaw,
   ) async {
@@ -201,54 +278,62 @@ class AvatarService implements ProfileAvatarInboundHandler {
     final updatedAtMs = payload['updatedAtMs'] is int
         ? payload['updatedAtMs'] as int
         : int.tryParse('${payload['updatedAtMs']}') ?? 0;
+    final rawRevision = payload['avatarRevision'];
+    final avatarRevision = rawRevision is int
+        ? rawRevision
+        : int.tryParse('${rawRevision ?? ''}') ?? 0;
     if (blobId.isEmpty || updatedAtMs <= 0) {
       return;
     }
 
     final current = _peerAvatars[sender];
-    if (current != null && current.updatedAtMs >= updatedAtMs) {
+    final currentRevision = current?.revision ?? 0;
+    if (avatarRevision > 0) {
+      if (avatarRevision <= currentRevision) {
+        return;
+      }
+    } else if (current != null && current.updatedAtMs >= updatedAtMs) {
       return;
     }
 
+    late final RelayBlobDownload blob;
     try {
-      final blob = await transport.downloadBlob(blobId);
-      if (blob.isNotFound) {
-        return;
-      }
-      if (blob.payload.isEmpty || blob.payload.length > _maxAvatarBytes) {
-        return;
-      }
-      final filePath = await storage.saveMediaBytes(
-        peerId: '_avatars',
-        messageId: '${sender}_$updatedAtMs',
-        fileName: 'avatar_$sender.${_safeMimeExt(mimeType)}',
-        bytes: blob.payload,
-      );
-      if (filePath.isEmpty) {
-        return;
-      }
+      blob = await transport.downloadBlob(blobId);
+    } catch (_) {
+      AppFileLogger.log('[profile] avatar download failed');
+      return;
+    }
+    if (blob.isNotFound) {
+      return;
+    }
+    if (blob.payload.isEmpty || blob.payload.length > _maxAvatarBytes) {
+      return;
+    }
+    final filePath = await storage.saveMediaBytes(
+      peerId: '_avatars',
+      messageId: '${sender}_$updatedAtMs',
+      fileName: 'avatar_$sender.${_safeMimeExt(mimeType)}',
+      bytes: blob.payload,
+    );
+    if (filePath.isEmpty) {
+      return;
+    }
 
-      if (current != null &&
-          current.path.isNotEmpty &&
-          current.path != filePath) {
-        await storage.deleteMediaFile(current.path);
-      }
-
-      _peerAvatars[sender] = _AvatarRecord(
+    await _commitAvatar(
+      sender,
+      _AvatarRecord(
         path: filePath,
         updatedAtMs: updatedAtMs,
+        revision: avatarRevision > 0
+            ? avatarRevision
+            : (currentRevision == 0 ? 1 : currentRevision),
         mimeType: mimeType,
-        embeddedBytesBase64: base64Encode(blob.payload),
-      );
-      await _persist();
-      _updatesController.add(sender);
-    } catch (_) {
-      // Ignore transient network/download errors.
-    }
+      ),
+    );
+    _updatesController.add(sender);
   }
 
-  @override
-  Future<void> handleIncomingAvatarRemoval(
+  Future<void> _handleIncomingAvatarRemoval(
     String senderPeerId,
     String payloadRaw,
   ) async {
@@ -269,21 +354,35 @@ class AvatarService implements ProfileAvatarInboundHandler {
     final updatedAtMs = payload['updatedAtMs'] is int
         ? payload['updatedAtMs'] as int
         : int.tryParse('${payload['updatedAtMs']}') ?? 0;
+    final rawRevision = payload['avatarRevision'];
+    final avatarRevision = rawRevision is int
+        ? rawRevision
+        : int.tryParse('${rawRevision ?? ''}') ?? 0;
     if (updatedAtMs <= 0) {
       return;
     }
     final current = _peerAvatars[sender];
-    if (current == null) {
-      return;
+    final currentRevision = current?.revision ?? 0;
+    if (avatarRevision > 0) {
+      if (avatarRevision <= currentRevision) {
+        return;
+      }
+    } else {
+      if (current == null || current.updatedAtMs > updatedAtMs) {
+        return;
+      }
     }
-    if (current.updatedAtMs > updatedAtMs) {
-      return;
-    }
-    if (current.path.isNotEmpty) {
-      await storage.deleteMediaFile(current.path);
-    }
-    _peerAvatars.remove(sender);
-    await _persist();
+    await _commitAvatar(
+      sender,
+      _AvatarRecord(
+        path: '',
+        updatedAtMs: updatedAtMs,
+        revision: avatarRevision > 0
+            ? avatarRevision
+            : (currentRevision == 0 ? 1 : currentRevision),
+        mimeType: current?.mimeType,
+      ),
+    );
     _updatesController.add(sender);
   }
 
@@ -310,19 +409,8 @@ class AvatarService implements ProfileAvatarInboundHandler {
       return;
     }
     final settings = storage.getSettings();
-    final encoded = settings.get(_localAvatarBytesB64Key) as String?;
-    if (encoded == null || encoded.isEmpty) {
-      return;
-    }
-    Uint8List bytes;
-    try {
-      bytes = base64Decode(encoded);
-    } catch (_) {
-      return;
-    }
-    if (bytes.isEmpty || bytes.length > _maxAvatarBytes) {
-      return;
-    }
+    final bytes = await _readLocalAvatarBytes();
+    if (bytes == null) return;
     final mimeType =
         (settings.get(_localAvatarMimeTypeKey) as String?) ?? 'image/png';
     await _announceLocalAvatarToRecipients(
@@ -330,10 +418,13 @@ class AvatarService implements ProfileAvatarInboundHandler {
       bytes: bytes,
       mimeType: mimeType,
       updatedAtMs: local.updatedAtMs,
+      avatarRevision: local.revision,
     );
   }
 
   Future<void> dispose() async {
+    _disposed = true;
+    await _mutation;
     await _updatesController.close();
   }
 
@@ -371,12 +462,15 @@ class AvatarService implements ProfileAvatarInboundHandler {
     return peers.toList(growable: false);
   }
 
-  Future<void> _broadcastLocalAvatarRemoval() async {
-    final updatedAtMs = DateTime.now().millisecondsSinceEpoch;
+  Future<void> _broadcastLocalAvatarRemoval({
+    required int updatedAtMs,
+    required int avatarRevision,
+  }) async {
     final payload = jsonEncode(<String, dynamic>{
       'type': 'avatar_remove',
-      'v': 1,
+      'v': 2,
       'updatedAtMs': updatedAtMs,
+      'avatarRevision': avatarRevision,
     });
     final recipients = await _knownPeerIds();
     for (final peerId in recipients) {
@@ -392,11 +486,51 @@ class AvatarService implements ProfileAvatarInboundHandler {
     }
   }
 
-  Future<void> _bootstrapSync() async {
+  Future<void> restoreLocalCache() => _serialize(_restoreLocalCache);
+
+  Future<void> _restoreLocalCache() async {
     await _recoverLocalAvatarFromEmbedded();
     await _recoverPeerAvatarsFromEmbedded();
+  }
+
+  Future<void> _retireAvatar(String peerId, _AvatarRecord record) async {
+    try {
+      await storage.deleteMediaFile(
+        record.path,
+        peerId: '_avatars',
+        messageId: '${peerId}_${record.updatedAtMs}',
+      );
+    } catch (_) {
+      AppFileLogger.log('[profile] obsolete avatar cleanup failed');
+    }
+  }
+
+  Future<Uint8List?> _readLocalAvatarBytes() async {
+    final local = _peerAvatars[transport.peerId];
+    if (local == null) return null;
+    try {
+      final lease = await storage.acquireMedia(local.path);
+      if (lease == null) return null;
+      try {
+        final file = File(lease.path);
+        if (await file.length() > _maxAvatarBytes) return null;
+        final bytes = await file.readAsBytes();
+        return bytes.isEmpty ? null : bytes;
+      } finally {
+        await lease.release();
+      }
+    } catch (_) {
+      AppFileLogger.log('[profile] local avatar access failed');
+      return null;
+    } // Profile announcement remains best effort.
+  }
+
+  Future<void> _bootstrapSync() async {
+    await restoreLocalCache();
     await _requestMissingPeerAvatars();
   }
+
+  Future<void> attachNetwork() => _requestMissingPeerAvatars();
 
   Future<void> _recoverLocalAvatarFromEmbedded() async {
     final local = _peerAvatars[transport.peerId];
@@ -427,6 +561,10 @@ class AvatarService implements ProfileAvatarInboundHandler {
         ? updatedRaw
         : int.tryParse('${updatedRaw ?? 0}') ??
               DateTime.now().millisecondsSinceEpoch;
+    final revisionRaw = settings.get(_localAvatarRevisionKey);
+    final revision = revisionRaw is int
+        ? revisionRaw
+        : int.tryParse('${revisionRaw ?? ''}') ?? 1;
     final path = await storage.saveMediaBytes(
       peerId: '_avatars',
       messageId: '${transport.peerId}_$updatedAtMs',
@@ -436,16 +574,21 @@ class AvatarService implements ProfileAvatarInboundHandler {
     if (path.isEmpty) {
       return;
     }
-    _peerAvatars[transport.peerId] = _AvatarRecord(
-      path: path,
-      updatedAtMs: updatedAtMs,
+    await _commitAvatar(
+      transport.peerId,
+      _AvatarRecord(
+        path: path,
+        updatedAtMs: updatedAtMs,
+        revision: revision,
+        mimeType: mimeType,
+      ),
     );
-    await _persist();
     _updatesController.add(transport.peerId);
   }
 
   Future<void> _recoverPeerAvatarsFromEmbedded() async {
     final peerIds = List<String>.from(_peerAvatars.keys);
+    final restoredPeerIds = <String>[];
     for (final peerId in peerIds) {
       if (peerId == transport.peerId) {
         continue;
@@ -454,38 +597,17 @@ class AvatarService implements ProfileAvatarInboundHandler {
       if (record == null) {
         continue;
       }
-      if (record.path.isNotEmpty && File(record.path).existsSync()) {
+      final restoredPath = await restoreCachedAvatar(peerId);
+      if (restoredPath != null) {
+        _peerAvatars[peerId] = record.copyWith(path: restoredPath);
+        restoredPeerIds.add(peerId);
         continue;
       }
-      final encoded = record.embeddedBytesBase64;
-      if (encoded == null || encoded.isEmpty) {
-        continue;
-      }
-      Uint8List bytes;
-      try {
-        bytes = base64Decode(encoded);
-      } catch (_) {
-        continue;
-      }
-      if (bytes.isEmpty || bytes.length > _maxAvatarBytes) {
-        continue;
-      }
-      final mimeType = (record.mimeType == null || record.mimeType!.isEmpty)
-          ? 'image/png'
-          : record.mimeType!;
-      final restoredPath = await storage.saveMediaBytes(
-        peerId: '_avatars',
-        messageId: '${peerId}_${record.updatedAtMs}',
-        fileName: 'avatar_$peerId.${_safeMimeExt(mimeType)}',
-        bytes: bytes,
-      );
-      if (restoredPath.isEmpty) {
-        continue;
-      }
-      _peerAvatars[peerId] = record.copyWith(path: restoredPath);
-      _updatesController.add(peerId);
     }
     await _persist();
+    for (final peerId in restoredPeerIds) {
+      _updatesController.add(peerId);
+    }
   }
 
   Future<void> _requestMissingPeerAvatars() async {
@@ -519,6 +641,7 @@ class AvatarService implements ProfileAvatarInboundHandler {
     required Uint8List bytes,
     required String mimeType,
     required int updatedAtMs,
+    required int avatarRevision,
   }) async {
     if (recipients.isEmpty) {
       return;
@@ -542,10 +665,11 @@ class AvatarService implements ProfileAvatarInboundHandler {
 
     final payload = jsonEncode(<String, dynamic>{
       'type': 'avatar_announce',
-      'v': 1,
+      'v': 2,
       'blobId': blobId,
       'mimeType': mimeType,
       'updatedAtMs': updatedAtMs,
+      'avatarRevision': avatarRevision,
       'sizeBytes': bytes.length,
     });
 
@@ -564,17 +688,26 @@ class AvatarService implements ProfileAvatarInboundHandler {
 
   void _loadFromStorage() {
     final settings = storage.getSettings();
-    final localPath = settings.get(_localAvatarPathKey) as String?;
+    final localPath = storage.mediaPaths.resolve(
+      settings.get(_localAvatarPathKey) as String?,
+    );
     final localUpdated = settings.get(_localAvatarUpdatedAtKey);
     final localUpdatedAtMs = localUpdated is int
         ? localUpdated
         : int.tryParse('${localUpdated ?? 0}') ?? 0;
-    if (localPath != null &&
+    final localRevisionRaw = settings.get(_localAvatarRevisionKey);
+    final localRevision = localRevisionRaw is int
+        ? localRevisionRaw
+        : int.tryParse('${localRevisionRaw ?? ''}') ?? 0;
+    final hasLocalFile =
+        localPath != null &&
         localPath.isNotEmpty &&
-        File(localPath).existsSync()) {
+        File(localPath).existsSync();
+    if (hasLocalFile || localRevision > 0) {
       _peerAvatars[transport.peerId] = _AvatarRecord(
-        path: localPath,
+        path: hasLocalFile ? localPath : '',
         updatedAtMs: localUpdatedAtMs,
+        revision: localRevision > 0 ? localRevision : 1,
       );
     }
 
@@ -592,56 +725,95 @@ class AvatarService implements ProfileAvatarInboundHandler {
         continue;
       }
       final map = Map<String, dynamic>.from(value);
-      final path = (map['path'] as String? ?? '').trim();
+      final path =
+          storage.mediaPaths.resolve(map['path'] as String?)?.trim() ?? '';
       final updatedRaw = map['updatedAtMs'];
       final updatedAtMs = updatedRaw is int
           ? updatedRaw
           : int.tryParse('${updatedRaw ?? 0}') ?? 0;
+      final revisionRaw = map['revision'];
+      final revision = revisionRaw is int
+          ? revisionRaw
+          : int.tryParse('${revisionRaw ?? ''}') ?? 0;
       final mimeType = (map['mimeType'] as String?)?.trim();
       final embeddedBytesBase64 = (map['embeddedBytesBase64'] as String?)
           ?.trim();
       final hasFile = path.isNotEmpty && File(path).existsSync();
       final hasEmbedded =
           embeddedBytesBase64 != null && embeddedBytesBase64.isNotEmpty;
-      if (!hasFile && !hasEmbedded) {
+      if (!hasFile && !hasEmbedded && revision <= 0) {
         continue;
       }
       _peerAvatars[peerId] = _AvatarRecord(
         path: hasFile ? path : '',
         updatedAtMs: updatedAtMs,
+        revision: revision > 0 ? revision : 1,
         mimeType: mimeType,
         embeddedBytesBase64: embeddedBytesBase64,
       );
     }
   }
 
-  Future<void> _persist() async {
-    final settings = storage.getSettings();
-    final local = _peerAvatars[transport.peerId];
-    if (local == null) {
-      await settings.delete(_localAvatarPathKey);
-      await settings.delete(_localAvatarUpdatedAtKey);
-    } else {
-      await settings.put(_localAvatarPathKey, local.path);
-      await settings.put(_localAvatarUpdatedAtKey, local.updatedAtMs);
-    }
-
+  Future<void> _persist({Map<String, _AvatarRecord>? records}) async {
+    final avatars = records ?? _peerAvatars;
+    final local = avatars[transport.peerId];
     final map = <String, dynamic>{};
-    final entries = List<MapEntry<String, _AvatarRecord>>.from(
-      _peerAvatars.entries,
-    );
-    for (final entry in entries) {
-      if (entry.key == transport.peerId) {
-        continue;
-      }
+    for (final entry in avatars.entries) {
+      if (entry.key == transport.peerId) continue;
       map[entry.key] = <String, dynamic>{
-        'path': entry.value.path,
+        'path': storage.mediaPaths.encode(entry.value.path),
         'updatedAtMs': entry.value.updatedAtMs,
+        'revision': entry.value.revision,
         'mimeType': entry.value.mimeType,
-        'embeddedBytesBase64': entry.value.embeddedBytesBase64,
+        // Retain migration evidence until a usable canonical object exists.
+        if (entry.value.path.isEmpty && entry.value.embeddedBytesBase64 != null)
+          'embeddedBytesBase64': entry.value.embeddedBytesBase64,
       };
     }
-    await settings.put(_settingsKey, map);
+    await storage.getSettings().updateAll((box) {
+      if (local == null) {
+        box.remove(_localAvatarPathKey);
+        box.remove(_localAvatarUpdatedAtKey);
+        box.remove(_localAvatarMimeTypeKey);
+        box.remove(_localAvatarBytesB64Key);
+      } else {
+        if (local.path.isEmpty) {
+          box.remove(_localAvatarPathKey);
+        } else {
+          box[_localAvatarPathKey] = storage.mediaPaths.encode(local.path);
+        }
+        box[_localAvatarUpdatedAtKey] = local.updatedAtMs;
+        box[_localAvatarRevisionKey] = local.revision;
+        if (local.mimeType != null) {
+          box[_localAvatarMimeTypeKey] = local.mimeType;
+        }
+        if (local.path.isNotEmpty) box.remove(_localAvatarBytesB64Key);
+      }
+      box[_settingsKey] = map;
+    });
+  }
+
+  Future<void> _commitAvatar(String peerId, _AvatarRecord? next) async {
+    final previous = _peerAvatars[peerId];
+    final records = Map<String, _AvatarRecord>.from(_peerAvatars);
+    if (next == null) {
+      records.remove(peerId);
+    } else {
+      records[peerId] = next;
+    }
+    try {
+      await _persist(records: records);
+    } catch (_) {
+      if (next != null) await _retireAvatar(peerId, next);
+      rethrow;
+    }
+    if (next == null) {
+      _peerAvatars.remove(peerId);
+    } else {
+      _peerAvatars[peerId] = next;
+    }
+    if (next != null) await _retireAvatar(peerId, next);
+    if (previous != null) await _retireAvatar(peerId, previous);
   }
 
   String _safeMimeExt(String mimeType) {
@@ -662,12 +834,14 @@ class AvatarService implements ProfileAvatarInboundHandler {
 class _AvatarRecord {
   final String path;
   final int updatedAtMs;
+  final int revision;
   final String? mimeType;
   final String? embeddedBytesBase64;
 
   const _AvatarRecord({
     required this.path,
     required this.updatedAtMs,
+    required this.revision,
     this.mimeType,
     this.embeddedBytesBase64,
   });
@@ -675,12 +849,14 @@ class _AvatarRecord {
   _AvatarRecord copyWith({
     String? path,
     int? updatedAtMs,
+    int? revision,
     String? mimeType,
     String? embeddedBytesBase64,
   }) {
     return _AvatarRecord(
       path: path ?? this.path,
       updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+      revision: revision ?? this.revision,
       mimeType: mimeType ?? this.mimeType,
       embeddedBytesBase64: embeddedBytesBase64 ?? this.embeddedBytesBase64,
     );

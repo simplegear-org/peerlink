@@ -4,6 +4,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../../core/runtime/diagnostic_log.dart' as diag;
@@ -23,7 +25,11 @@ class MessageVideoPreview extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    _logFrameState('black-placeholder');
+    _logFrameState(
+      message.thumbnailPath?.isNotEmpty == true
+          ? 'thumbnail'
+          : 'black-placeholder',
+    );
     return ClipRRect(
       borderRadius: BorderRadius.circular(18),
       child: AspectRatio(
@@ -34,7 +40,17 @@ class MessageVideoPreview extends StatelessWidget {
             fit: StackFit.expand,
             alignment: Alignment.center,
             children: [
-              const ColoredBox(color: Colors.black),
+              if (message.thumbnailPath?.isNotEmpty == true)
+                Image.file(
+                  File(message.thumbnailPath!),
+                  fit: BoxFit.cover,
+                  cacheWidth: 640,
+                  cacheHeight: 440,
+                  errorBuilder: (_, _, _) =>
+                      const ColoredBox(color: Colors.black),
+                )
+              else
+                const ColoredBox(color: Colors.black),
               Center(
                 child: Container(
                   width: 68,
@@ -60,17 +76,15 @@ class MessageVideoPreview extends StatelessWidget {
     );
   }
 
-  void _logFrameState(String event, {Object? error}) {
+  void _logFrameState(String event) {
     final key = '$event|${message.id}|${message.thumbnailPath ?? ""}';
     if (!_loggedFrames.add(key)) {
       return;
     }
     diag.log(
       '[chat_media] video-preview $event messageId=${message.id} '
-      'hasLocalFile=$hasLocalFile local=${message.localFilePath ?? ""} '
-      'thumbMessage=${message.thumbnailPath ?? ""} '
-      'mime=${message.mimeType ?? ""} file=${message.fileName ?? ""} '
-      'error=${error ?? ""}',
+      'hasLocalFile=$hasLocalFile thumbnailPresent=${message.thumbnailPath?.isNotEmpty == true} '
+      'metadata=redacted',
       name: 'chat',
       level: 900,
     );

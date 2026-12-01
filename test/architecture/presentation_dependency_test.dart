@@ -18,6 +18,8 @@ void main() {
         'ContactsRepository',
         'PeerAccessControlService',
         'ServerHealthCoordinator',
+        'ServerAvailabilityService',
+        'InfrastructureRoutingService',
         'AppDataCleanerService',
         'PushTokenService',
         'TermsAcceptanceService',
@@ -54,6 +56,8 @@ void main() {
         'ContactsRepository',
         'PeerAccessControlService',
         'ServerHealthCoordinator',
+        'ServerAvailabilityService',
+        'InfrastructureRoutingService',
         'AppDataCleanerService',
         'PushTokenService',
         'TermsAcceptanceService',
@@ -418,6 +422,21 @@ void main() {
       reason: 'PresenceService needs only the presence stream capability.',
     );
   });
+
+  test(
+    'ChatScreen preserves the shared image cache and uses scoped telemetry',
+    () {
+      final source = dartSourcesUnder(const ['lib/ui/screens']).singleWhere(
+        (source) => source.path == 'lib/ui/screens/chat_screen.dart',
+      );
+
+      expect(source.content, isNot(contains('imageCache.clear()')));
+      expect(source.content, isNot(contains('imageCache.clearLiveImages()')));
+      expect(source.content, contains('UiPerformanceScreenSession'));
+      expect(source.content, contains("openScreen('chat')"));
+      expect(source.content, isNot(contains('addTimingsCallback')));
+    },
+  );
 
   test('AppRestrictionController depends on narrow node APIs', () {
     final source = dartSourcesUnder(const ['lib/ui/state']).singleWhere(

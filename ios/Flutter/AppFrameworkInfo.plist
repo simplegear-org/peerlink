@@ -10,17 +10,15 @@
   <string>io.flutter.flutter.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
-  <key>MinimumOSVersion</key>
-  <string>15.0</string>
   <key>CFBundleName</key>
   <string>App</string>
   <key>CFBundlePackageType</key>
   <string>FMWK</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.14.3</string>
+  <string>4.0.15</string>
   <key>CFBundleSignature</key>
   <string>????</string>
   <key>CFBundleVersion</key>
-  <string>2026092202</string>
+  <string>2026112802</string>
 </dict>
 </plist>

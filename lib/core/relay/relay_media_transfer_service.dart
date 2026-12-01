@@ -8,9 +8,11 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import '../runtime/app_file_logger.dart';
+import '../runtime/structured_diagnostic.dart';
 import '../runtime/storage_service.dart';
 import 'relay_models.dart';
 import 'relay_transfer_status.dart';
+import 'media_receive_diagnostics.dart';
 
 typedef RelayMediaDownloadProgressCallback =
     void Function({
@@ -160,6 +162,8 @@ class RelayMediaTransferService {
       RelayTransferStatus.incomingRetrying;
   static const String incomingDownloadStatus =
       RelayTransferStatus.incomingDownloading;
+  static const String incomingDeferredStatus =
+      RelayTransferStatus.incomingDeferred;
   static const String incomingCompleteStatus =
       RelayTransferStatus.incomingDownloadComplete;
   static const String incomingDecryptStatus =
@@ -234,148 +238,170 @@ class RelayMediaTransferService {
     String? transformStatus,
     int attempts = 2,
     Duration retryDelay = const Duration(milliseconds: 500),
-  }) async {
-    final startedAt = DateTime.now();
-    _log(
-      'relay-download-start peer=$peerId messageId=$messageId blobId=$blobId '
-      'fileName=${fileName ?? '-'} attempts=$attempts '
-      'transferId=${transferId ?? '-'} transform=${transformPayload != null}',
-    );
-    await _safeStage(
-      peerId: peerId,
-      messageId: messageId,
-      onStage: onStage,
-      transferredBytes: 0,
-      sendProgress: null,
-      transferStatus: incomingFetchStatus,
-    );
-
-    final retryResult = await _downloadBlobWithRetry(
-      peerId: peerId,
-      messageId: messageId,
-      blobId: blobId,
-      attempts: attempts,
-      retryDelay: retryDelay,
-      operation: downloadBlob,
-      onProgress: onProgress,
-      fileName: fileName,
-      transferId: transferId,
-    );
-    final blob = retryResult.download;
-    if (blob == null) {
-      final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
+  }) => AppFileLogger.context.trace(
+    DiagnosticEventCode.mediaDownload,
+    DiagnosticComponent.media,
+    DiagnosticStage.operation,
+    () async {
+      final startedAt = DateTime.now();
       _log(
-        'relay-download-failed peer=$peerId messageId=$messageId '
-        'blobId=$blobId elapsedMs=$elapsedMs error=${retryResult.error}',
+        'relay-download-start peer=$peerId messageId=$messageId blobId=$blobId '
+        'metadata=redacted attempts=$attempts '
+        'transferId=${transferId ?? '-'} transform=${transformPayload != null}',
       );
-      return RelayMediaRestoreResult.failed(
-        retryResult.error ?? StateError('Relay blob download failed'),
-        retryResult.stackTrace,
-        RelayMediaRestoreFailureKind.downloadFailed,
+      await _safeStage(
+        peerId: peerId,
+        messageId: messageId,
+        onStage: onStage,
+        transferredBytes: 0,
+        sendProgress: null,
+        transferStatus: incomingFetchStatus,
       );
-    }
-    if (blob.isNotFound) {
-      final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
-      _log(
-        'restore not-found peer=$peerId messageId=$messageId '
-        'blobId=$blobId elapsedMs=$elapsedMs',
-      );
-      return RelayMediaRestoreResult.notFound(blobId);
-    }
-    _log(
-      'relay-download-complete peer=$peerId messageId=$messageId '
-      'blobId=$blobId bytes=${blob.payload.length} elapsedMs='
-      '${DateTime.now().difference(startedAt).inMilliseconds}',
-    );
 
-    Uint8List bytes;
-    try {
-      if (transformPayload != null) {
+      final retryResult = await _downloadBlobWithRetry(
+        peerId: peerId,
+        messageId: messageId,
+        blobId: blobId,
+        attempts: attempts,
+        retryDelay: retryDelay,
+        operation: downloadBlob,
+        onProgress: onProgress,
+        fileName: fileName,
+        transferId: transferId,
+      );
+      final blob = retryResult.download;
+      if (blob == null) {
+        final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
         _log(
-          'decrypt-start peer=$peerId messageId=$messageId blobId=$blobId '
-          'bytes=${blob.payload.length}',
+          'relay-download-failed peer=$peerId messageId=$messageId '
+          'blobId=$blobId elapsedMs=$elapsedMs error=${retryResult.error}',
         );
-        await _safeStage(
-          peerId: peerId,
-          messageId: messageId,
-          onStage: onStage,
-          transferredBytes: blob.sizeBytes,
-          sendProgress: 0.85,
-          transferStatus: transformStatus ?? incomingDecryptStatus,
+        return RelayMediaRestoreResult.failed(
+          retryResult.error ?? StateError('Relay blob download failed'),
+          retryResult.stackTrace,
+          RelayMediaRestoreFailureKind.downloadFailed,
         );
-        bytes = await transformPayload(blob);
-        _log(
-          'decrypt-success peer=$peerId messageId=$messageId '
-          'blobId=$blobId bytes=${bytes.length} elapsedMs='
-          '${DateTime.now().difference(startedAt).inMilliseconds}',
-        );
-      } else {
-        bytes = blob.payload;
       }
-    } catch (error, stackTrace) {
-      final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
+      if (blob.isNotFound) {
+        final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
+        _log(
+          'restore not-found peer=$peerId messageId=$messageId '
+          'blobId=$blobId elapsedMs=$elapsedMs',
+        );
+        return RelayMediaRestoreResult.notFound(blobId);
+      }
       _log(
-        'decrypt-failed peer=$peerId messageId=$messageId '
-        'blobId=$blobId elapsedMs=$elapsedMs exception=$error '
-        'stackTrace=$stackTrace',
+        'relay-download-complete peer=$peerId messageId=$messageId '
+        'blobId=$blobId bytes=${blob.payload.length} elapsedMs='
+        '${DateTime.now().difference(startedAt).inMilliseconds}',
       );
-      return RelayMediaRestoreResult.failed(
-        error,
-        stackTrace,
-        RelayMediaRestoreFailureKind.decryptFailed,
-      );
-    }
 
-    _log(
-      'save-start peer=$peerId messageId=$messageId blobId=$blobId '
-      'fileName=${fileName ?? blob.fileName} bytes=${bytes.length}',
-    );
-    await _safeStage(
-      peerId: peerId,
-      messageId: messageId,
-      onStage: onStage,
-      transferredBytes: bytes.length,
-      sendProgress: 0.95,
-      transferStatus: incomingSaveStatus,
-    );
+      Uint8List bytes;
+      try {
+        if (transformPayload != null) {
+          _log(
+            'decrypt-start peer=$peerId messageId=$messageId blobId=$blobId '
+            'bytes=${blob.payload.length}',
+          );
+          await _safeStage(
+            peerId: peerId,
+            messageId: messageId,
+            onStage: onStage,
+            transferredBytes: blob.sizeBytes,
+            sendProgress: 0.85,
+            transferStatus: transformStatus ?? incomingDecryptStatus,
+          );
+          bytes = await traceMediaReceive(
+            MediaReceiveStage.decrypt,
+            () => transformPayload(blob),
+          );
+          _log(
+            'decrypt-success peer=$peerId messageId=$messageId '
+            'blobId=$blobId bytes=${bytes.length} elapsedMs='
+            '${DateTime.now().difference(startedAt).inMilliseconds}',
+          );
+        } else {
+          bytes = blob.payload;
+        }
+      } catch (error, stackTrace) {
+        final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
+        _log(
+          'decrypt-failed peer=$peerId messageId=$messageId '
+          'blobId=$blobId elapsedMs=$elapsedMs exception=$error '
+          'stackTrace=$stackTrace',
+        );
+        return RelayMediaRestoreResult.failed(
+          error,
+          stackTrace,
+          RelayMediaRestoreFailureKind.decryptFailed,
+        );
+      }
 
-    try {
-      final path = await saveBytes(
-        fileName: fileName ?? blob.fileName,
-        bytes: bytes,
+      _log(
+        'save-start peer=$peerId messageId=$messageId blobId=$blobId '
+        'metadata=redacted bytes=${bytes.length}',
       );
-      if (path.isEmpty) {
+      await _safeStage(
+        peerId: peerId,
+        messageId: messageId,
+        onStage: onStage,
+        transferredBytes: bytes.length,
+        sendProgress: 0.95,
+        transferStatus: incomingSaveStatus,
+      );
+
+      try {
+        final path = await traceMediaReceive(
+          MediaReceiveStage.save,
+          () => saveBytes(fileName: fileName ?? blob.fileName, bytes: bytes),
+        );
+        if (path.isEmpty) {
+          final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
+          _log(
+            'save-failed peer=$peerId messageId=$messageId '
+            'blobId=$blobId elapsedMs=$elapsedMs error=empty-path',
+          );
+          return RelayMediaRestoreResult.failed(
+            StateError('Relay media save returned empty path'),
+            null,
+            RelayMediaRestoreFailureKind.saveFailed,
+          );
+        }
+        final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
+        _log(
+          'save-success peer=$peerId messageId=$messageId blobId=$blobId '
+          'bytes=${bytes.length} path=$path elapsedMs=$elapsedMs',
+        );
+        return RelayMediaRestoreResult.saved(path);
+      } catch (error, stackTrace) {
         final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
         _log(
           'save-failed peer=$peerId messageId=$messageId '
-          'blobId=$blobId elapsedMs=$elapsedMs error=empty-path',
+          'blobId=$blobId elapsedMs=$elapsedMs exception=$error '
+          'stackTrace=$stackTrace',
         );
         return RelayMediaRestoreResult.failed(
-          StateError('Relay media save returned empty path'),
-          null,
+          error,
+          stackTrace,
           RelayMediaRestoreFailureKind.saveFailed,
         );
       }
-      final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
-      _log(
-        'save-success peer=$peerId messageId=$messageId blobId=$blobId '
-        'bytes=${bytes.length} path=$path elapsedMs=$elapsedMs',
-      );
-      return RelayMediaRestoreResult.saved(path);
-    } catch (error, stackTrace) {
-      final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
-      _log(
-        'save-failed peer=$peerId messageId=$messageId '
-        'blobId=$blobId elapsedMs=$elapsedMs exception=$error '
-        'stackTrace=$stackTrace',
-      );
-      return RelayMediaRestoreResult.failed(
-        error,
-        stackTrace,
-        RelayMediaRestoreFailureKind.saveFailed,
-      );
-    }
-  }
+    },
+    outcome: (result) => result.status == RelayMediaRestoreStatus.saved
+        ? DiagnosticResult.success
+        : result.isRelayUnavailable
+        ? DiagnosticResult.deferred
+        : DiagnosticResult.failed,
+    reason: (result) => result.status == RelayMediaRestoreStatus.saved
+        ? DiagnosticReason.none
+        : result.status == RelayMediaRestoreStatus.notFound
+        ? DiagnosticReason.notFound
+        : result.isRelayUnavailable
+        ? DiagnosticReason.relayUnavailable
+        : result.error != null
+        ? classifyDiagnosticError(result.error!)
+        : DiagnosticReason.emptyResult,
+  );
 
   Future<_RelayBlobDownloadRetryResult> _downloadBlobWithRetry({
     required String peerId,
@@ -393,6 +419,14 @@ class RelayMediaTransferService {
     StackTrace? lastStackTrace;
 
     for (var attempt = 0; attempt < attempts; attempt++) {
+      AppFileLogger.context.event(
+        DiagnosticEventCode.mediaDownload,
+        DiagnosticComponent.media,
+        DiagnosticStage.download,
+        DiagnosticResult.start,
+        attempt: attempt + 1,
+      );
+      final progressDiagnostics = MediaDownloadProgressDiagnostics();
       var lastLoggedPercent = -1;
       var lastLoggedBytes = -1;
       _log(
@@ -404,6 +438,7 @@ class RelayMediaTransferService {
         required int totalBytes,
         required String status,
       }) {
+        progressDiagnostics.report(receivedBytes, totalBytes);
         final percent = totalBytes > 0
             ? ((receivedBytes * 100) ~/ totalBytes).clamp(0, 100)
             : -1;
@@ -416,7 +451,7 @@ class RelayMediaTransferService {
           _log(
             'relay-download-progress peer=$peerId messageId=$messageId '
             'blobId=$blobId transferId=${transferId ?? '-'} '
-            'fileName=${fileName ?? '-'} bytes=$receivedBytes/$totalBytes '
+            'metadata=redacted bytes=$receivedBytes/$totalBytes '
             'percent=${percent >= 0 ? percent : '-'} '
             'transferStatus=$status attempt=${attempt + 1}/$attempts',
           );
@@ -437,7 +472,10 @@ class RelayMediaTransferService {
 
       Future<RelayBlobDownload> attemptFuture;
       try {
-        attemptFuture = operation(progressCallback);
+        attemptFuture = traceMediaReceive(
+          MediaReceiveStage.download,
+          () => operation(progressCallback),
+        );
       } catch (error, stackTrace) {
         attemptFuture = Future<RelayBlobDownload>.error(error, stackTrace);
       }
@@ -463,6 +501,19 @@ class RelayMediaTransferService {
 
       lastError = result.error;
       lastStackTrace = result.stackTrace;
+      AppFileLogger.context.event(
+        DiagnosticEventCode.mediaDownload,
+        DiagnosticComponent.media,
+        DiagnosticStage.download,
+        DiagnosticResult.failed,
+        attempt: attempt + 1,
+        retryable: attempt + 1 < attempts,
+        reason: lastError is RelayUnavailableException
+            ? DiagnosticReason.relayUnavailable
+            : lastError != null
+            ? classifyDiagnosticError(lastError)
+            : DiagnosticReason.emptyResult,
+      );
       _log(
         'relay-download-failed peer=$peerId messageId=$messageId '
         'blobId=$blobId attempt=${attempt + 1}/$attempts error=$lastError',
@@ -493,10 +544,13 @@ class RelayMediaTransferService {
       'sendProgress=$sendProgress',
     );
     try {
-      await onStage(
-        transferredBytes: transferredBytes,
-        sendProgress: sendProgress,
-        transferStatus: transferStatus,
+      await traceMediaReceive(
+        MediaReceiveStage.stageUpdate,
+        () => onStage(
+          transferredBytes: transferredBytes,
+          sendProgress: sendProgress,
+          transferStatus: transferStatus,
+        ),
       );
       _log(
         'message-replace-success peer=$peerId messageId=$messageId '
@@ -546,7 +600,7 @@ class RelayMediaRetryCoordinator {
   static const Duration retryDelay = Duration(seconds: 4);
   static const String stateKey = 'incoming_relay_media_retry_v1';
 
-  final SecureStorageBox settingsBox;
+  final ApplicationStateBox settingsBox;
   final Map<String, Timer> _timers = <String, Timer>{};
 
   RelayMediaRetryCoordinator({required this.settingsBox});
@@ -581,6 +635,38 @@ class RelayMediaRetryCoordinator {
       return true;
     }
     return DateTime.now().millisecondsSinceEpoch >= nextRetryAtMs;
+  }
+
+  bool isDeferred(String key) => _states()[key]?['deferred'] == true;
+
+  /// Existing encrypted settings journal; no separate media download journal.
+  Iterable<({String peerId, String messageId})> deferredEntries(
+    int limit,
+  ) sync* {
+    var count = 0;
+    for (final state in _states().values) {
+      if (state['deferred'] != true) continue;
+      final peer = state['peerId'];
+      final message = state['messageId'];
+      if (peer is! String || message is! String) continue;
+      if (count++ >= limit) return;
+      yield (peerId: peer, messageId: message);
+    }
+  }
+
+  Future<void> defer({
+    required String peerId,
+    required String messageId,
+  }) async {
+    final key = mediaKey(peerId, messageId);
+    final states = _states();
+    states[key] = <String, dynamic>{
+      'peerId': peerId,
+      'messageId': messageId,
+      'deferred': true,
+      'deferredAtMs': DateTime.now().millisecondsSinceEpoch,
+    };
+    await _saveStates(states);
   }
 
   Future<bool> recordFailure({

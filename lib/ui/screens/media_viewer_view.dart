@@ -8,6 +8,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
 
@@ -15,19 +16,64 @@ import '../../core/runtime/app_file_logger.dart';
 import '../localization/app_strings.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import '../theme/app_theme.dart';
+import '../widgets/message_file_availability_cache.dart';
 import 'media_viewer_styles.dart';
+import '../widgets/local_media_scope.dart';
+import '../../features/media/application/local_media_access.dart';
 
-class MediaImageViewer extends StatelessWidget {
+class MediaImageViewer extends StatefulWidget {
   final Message message;
 
   const MediaImageViewer({super.key, required this.message});
 
   @override
+  State<MediaImageViewer> createState() => _MediaImageViewerState();
+}
+
+class _MediaImageViewerState extends State<MediaImageViewer> {
+  bool? _hasLocalFile;
+  File? _thumbnail;
+  int _availabilityGeneration = 0;
+
+  Message get message => widget.message;
+
+  @override
+  void initState() {
+    super.initState();
+    _resolveFileAvailability();
+  }
+
+  @override
+  void didUpdateWidget(covariant MediaImageViewer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.message.localFilePath != widget.message.localFilePath ||
+        oldWidget.message.thumbnailPath != widget.message.thumbnailPath) {
+      _resolveFileAvailability();
+    }
+  }
+
+  Future<void> _resolveFileAvailability() async {
+    final generation = ++_availabilityGeneration;
+    final localPath = message.localFilePath;
+    final thumbnailPath = message.thumbnailPath;
+    final results = await Future.wait<bool>([
+      MessageFileAvailabilityCache.exists(localPath),
+      MessageFileAvailabilityCache.exists(thumbnailPath),
+    ]);
+    if (!mounted || generation != _availabilityGeneration) {
+      return;
+    }
+    setState(() {
+      _hasLocalFile = results[0];
+      _thumbnail = results[1] ? message.thumbnailFile : null;
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     final bytes = message.fileBytes;
-    final localFile = message.localFile;
-    if (localFile != null && localFile.existsSync()) {
-      final thumbnail = _existingThumbnail(message);
+    final localFile = _hasLocalFile == true ? message.localFile : null;
+    if (localFile != null) {
       final cacheWidth = _imageCacheWidth(context);
       return InteractiveViewer(
         minScale: MediaViewerStyles.imageMinScale,
@@ -45,9 +91,9 @@ class MediaImageViewer extends StatelessWidget {
               return Stack(
                 fit: StackFit.expand,
                 children: [
-                  if (thumbnail != null)
+                  if (_thumbnail != null)
                     Image.file(
-                      thumbnail,
+                      _thumbnail!,
                       fit: BoxFit.contain,
                       filterQuality: FilterQuality.low,
                     ),
@@ -63,6 +109,10 @@ class MediaImageViewer extends StatelessWidget {
           ),
         ),
       );
+    }
+
+    if (bytes == null && _hasLocalFile != false) {
+      return const Center(child: _MediaLoadingIndicator());
     }
 
     if (bytes == null) {
@@ -100,19 +150,24 @@ class MediaImageViewer extends StatelessWidget {
     );
   }
 
-  File? _existingThumbnail(Message message) {
-    final thumbnail = message.thumbnailFile;
-    if (thumbnail == null || !thumbnail.existsSync()) {
-      return null;
-    }
-    return thumbnail;
-  }
-
   int _imageCacheWidth(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
     final logicalWidth = size.width <= 0 ? 720.0 : size.width;
     return (logicalWidth * pixelRatio).round().clamp(480, 1280);
+  }
+
+  @override
+  void dispose() {
+    _availabilityGeneration++;
+    final original = message.localFile;
+    if (original != null) {
+      FileImage(original).evict().catchError((Object _) {
+        AppFileLogger.log('[media] original image eviction failed');
+        return false;
+      });
+    }
+    super.dispose();
   }
 }
 
@@ -178,22 +233,54 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
   VideoPlayerController? _videoController;
   Future<void>? _videoInit;
   File? _tempVideoFile;
-  bool _ownsTempVideoFile = false;
+  LocalMediaLease? _fallbackLease;
+  LocalMediaLease? _playbackLease;
 
   @override
   void initState() {
     super.initState();
-    _videoInit = _prepareVideo();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _videoInit ??= _prepareVideo();
   }
 
   Future<void> _prepareVideo() async {
+    try {
+      await _prepareVideoSource();
+    } catch (_) {
+      try {
+        await _cleanupVideo();
+      } catch (_) {
+        AppFileLogger.log('[media_viewer] failed video cleanup deferred');
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _prepareVideoSource() async {
     final bytes = widget.message.fileBytes;
-    final fileName = widget.message.fileName ?? '${widget.message.id}.mp4';
+    final localAccess = LocalMediaScope.maybeOf(context);
+    await LocalMediaScope.playbackOf(context)?.preparePlayback();
+    final ManagedMediaTemporaryAccess? writableAccess =
+        localAccess is ManagedMediaTemporaryAccess
+        ? localAccess as ManagedMediaTemporaryAccess
+        : null;
+    // A remote filename must not influence paths inside an owned temporary directory.
+    // Canonical media owner provides a restricted extension for fallback.
     final localFile = widget.message.localFile;
     if (localFile != null && await localFile.exists()) {
-      final controller = VideoPlayerController.file(localFile);
+      _playbackLease = await localAccess?.acquireMedia(localFile.path);
+      if (localAccess != null && _playbackLease == null) {
+        throw StateError('video_not_loaded');
+      }
+      final readable = _playbackLease == null
+          ? localFile
+          : File(_playbackLease!.path);
+      final controller = VideoPlayerController.file(readable);
       _tempVideoFile = localFile;
-      _ownsTempVideoFile = false;
       _videoController = controller;
       await _initializeController(controller, localFile);
       await controller.setLooping(true);
@@ -207,11 +294,14 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
       throw StateError('video_not_loaded');
     }
 
-    final dir = await Directory.systemTemp.createTemp('peerlink-media-');
-    final file = File('${dir.path}/$fileName');
+    if (writableAccess == null) {
+      throw StateError('Managed media temporary storage unavailable');
+    }
+    final lease = await writableAccess.createWritableMedia(extension: '.mp4');
+    _fallbackLease = lease;
+    final file = File(lease.path);
     await file.writeAsBytes(bytes, flush: true);
     _tempVideoFile = file;
-    _ownsTempVideoFile = true;
 
     final controller = VideoPlayerController.file(file);
     _videoController = controller;
@@ -228,24 +318,56 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
   ) async {
     try {
       await controller.initialize();
-    } catch (error, stackTrace) {
-      AppFileLogger.log(
-        '[media_viewer] video init failed messageId=${widget.message.id} '
-        'file=${file.path} error=$error',
-        stackTrace: stackTrace,
-      );
+      // The video plugin can preserve a stale playAndRecord category. Reassert
+      // media routing after its initialization, before any play/resume action.
+      if (mounted) await LocalMediaScope.playbackOf(context)?.preparePlayback();
+    } catch (error) {
+      // Fixed categories only: player exceptions can expose private file paths.
+      final category = error is PlatformException
+          ? 'platform'
+          : error is FileSystemException
+          ? 'filesystem'
+          : 'unknown';
+      AppFileLogger.log('[media_viewer] video init failed category=$category');
       rethrow;
     }
   }
 
   @override
   void dispose() {
-    _videoController?.dispose();
-    final file = _tempVideoFile;
-    if (file != null && _ownsTempVideoFile) {
-      unawaited(file.parent.delete(recursive: true));
-    }
+    unawaited(
+      () async {
+        // Initialization may still be acquiring/writing the lease. Close the
+        // decoder before releasing its pin, even if the parent scope disposed.
+        try {
+          await _videoInit;
+        } catch (_) {
+          AppFileLogger.log(
+            '[media_viewer] disposed video initialization failed',
+          );
+        }
+        await _cleanupVideo();
+      }().catchError((Object _) {
+        AppFileLogger.log('[media_viewer] video cleanup failed');
+      }),
+    );
     super.dispose();
+  }
+
+  Future<void> _cleanupVideo() async {
+    final controller = _videoController;
+    _videoController = null;
+    try {
+      if (controller != null) await controller.dispose();
+    } finally {
+      try {
+        await _fallbackLease?.release();
+        _fallbackLease = null;
+      } finally {
+        await _playbackLease?.release();
+        _playbackLease = null;
+      }
+    }
   }
 
   @override
@@ -302,13 +424,21 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
                 final playing = value.isPlaying;
                 return GestureDetector(
                   behavior: HitTestBehavior.opaque,
-                  onTap: () {
-                    if (playing) {
-                      controller.pause();
-                    } else {
-                      controller.play();
+                  onTap: () async {
+                    try {
+                      if (playing) {
+                        await controller.pause();
+                      } else {
+                        await LocalMediaScope.playbackOf(
+                          context,
+                        )?.preparePlayback();
+                        if (!mounted) return;
+                        await controller.play();
+                      }
+                    } catch (_) {
+                      AppFileLogger.log('[media] video playback unavailable');
                     }
-                    setState(() {});
+                    if (mounted) setState(() {});
                   },
                   child: AnimatedOpacity(
                     opacity: playing ? 0 : 1,
@@ -429,15 +559,46 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
   }
 }
 
-class _VideoErrorFallback extends StatelessWidget {
+class _VideoErrorFallback extends StatefulWidget {
   final String message;
   final File? file;
 
   const _VideoErrorFallback({required this.message, required this.file});
 
   @override
+  State<_VideoErrorFallback> createState() => _VideoErrorFallbackState();
+}
+
+class _VideoErrorFallbackState extends State<_VideoErrorFallback> {
+  bool? _canShare;
+
+  @override
+  void initState() {
+    super.initState();
+    _resolveShareAvailability();
+  }
+
+  @override
+  void didUpdateWidget(covariant _VideoErrorFallback oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.file?.path != widget.file?.path) {
+      _resolveShareAvailability();
+    }
+  }
+
+  Future<void> _resolveShareAvailability() async {
+    final canShare = await MessageFileAvailabilityCache.exists(
+      widget.file?.path,
+    );
+    if (mounted) {
+      setState(() => _canShare = canShare);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final canShare = file != null && file!.existsSync();
+    final file = widget.file;
+    final canShare = _canShare == true && file != null;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -445,20 +606,31 @@ class _VideoErrorFallback extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              message,
+              widget.message,
               style: const TextStyle(color: Colors.white70),
               textAlign: TextAlign.center,
             ),
             if (canShare) ...[
               const SizedBox(height: 18),
               FilledButton.icon(
-                onPressed: () {
-                  SharePlus.instance.share(
-                    ShareParams(
-                      text: file!.uri.pathSegments.last,
-                      files: [XFile(file!.path)],
-                    ),
-                  );
+                onPressed: () async {
+                  LocalMediaLease? lease;
+                  try {
+                    lease = await LocalMediaScope.acquireShared(
+                      context,
+                      file.path,
+                    );
+                    await SharePlus.instance.share(
+                      ShareParams(
+                        text: file.uri.pathSegments.last,
+                        files: [XFile(lease?.path ?? file.path)],
+                      ),
+                    );
+                  } catch (_) {
+                    AppFileLogger.log('[media] share failed');
+                  } finally {
+                    await lease?.release();
+                  }
                 },
                 icon: const Icon(Icons.open_in_new_rounded),
                 label: Text(context.strings.openInAnotherApp),

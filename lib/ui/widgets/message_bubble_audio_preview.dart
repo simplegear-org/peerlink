@@ -4,6 +4,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+import '../../core/runtime/app_file_logger.dart';
+import '../../features/media/application/local_media_access.dart';
 import 'dart:async';
 
 import 'package:audioplayers/audioplayers.dart';
@@ -13,6 +15,7 @@ import '../localization/app_strings.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import '../theme/app_theme.dart';
 import 'message_file_availability_cache.dart';
+import 'local_media_scope.dart';
 
 class MessageAudioPreview extends StatefulWidget {
   final Message message;
@@ -25,6 +28,7 @@ class MessageAudioPreview extends StatefulWidget {
 
 class MessageAudioPreviewState extends State<MessageAudioPreview> {
   late final AudioPlayer _player;
+  LocalMediaLease? _mediaLease;
   Duration _duration = Duration.zero;
   Duration _position = Duration.zero;
   PlayerState _playerState = PlayerState.stopped;
@@ -68,7 +72,11 @@ class MessageAudioPreviewState extends State<MessageAudioPreview> {
   @override
   void dispose() {
     _generation++;
-    _player.dispose();
+    _player.dispose().whenComplete(() => _mediaLease?.release()).catchError((
+      Object _,
+    ) {
+      AppFileLogger.log('[media] audio cleanup failed');
+    });
     super.dispose();
   }
 
@@ -83,12 +91,28 @@ class MessageAudioPreviewState extends State<MessageAudioPreview> {
       return;
     }
 
-    if (_playerState == PlayerState.paused) {
-      await _player.resume();
-      return;
+    try {
+      final access = LocalMediaScope.maybeOf(context);
+      await LocalMediaScope.playbackOf(context)?.preparePlayback();
+      if (!mounted) return;
+      if (_playerState == PlayerState.paused) {
+        await _player.resume();
+        return;
+      }
+      _mediaLease ??= await access?.acquireMedia(file.path);
+      if (!mounted) {
+        await _mediaLease?.release();
+        return;
+      }
+      final path = access == null ? file.path : _mediaLease?.path;
+      if (mounted && path != null) await _player.play(DeviceFileSource(path));
+    } catch (error) {
+      // A decoder failure is not proof that the canonical attachment vanished.
+      // Keep the play button available so the user can retry.
+      AppFileLogger.log(
+        '[media] audio playback failed category=${error is StateError ? 'state' : 'player'}',
+      );
     }
-
-    await _player.play(DeviceFileSource(file.path));
   }
 
   Future<void> _resolveLocalFile(int generation) async {

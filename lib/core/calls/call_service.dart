@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import '../runtime/app_file_logger.dart';
+import '../runtime/structured_diagnostic.dart';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -41,17 +43,97 @@ import 'call_state_factory_helper.dart';
 import 'call_state_update_helper.dart';
 import 'call_terminal_lifecycle_controller.dart';
 import 'call_runtime_logger.dart';
+import 'package:peerlink/features/calls/application/call_proximity_port.dart';
+import 'package:peerlink/features/calls/application/call_proximity_controller.dart';
 
 class CallService {
+  CallProximityController? _proximity;
+  bool _disposed = false;
+  DiagnosticContext? _diagnostic;
+  DiagnosticReason _terminalReason = DiagnosticReason.none;
+
+  Future<void> _sendCallSignal(
+    String peerId,
+    String type,
+    Map<String, dynamic> data,
+  ) {
+    final context = _diagnostic;
+    if (context == null ||
+        !const {
+          'call_invite',
+          'call_accept',
+          'call_reject',
+          'call_end',
+        }.contains(type)) {
+      return signaling.sendSignal(peerId, type, data);
+    }
+    return context.trace(
+      DiagnosticEventCode.callSignalingCompleted,
+      DiagnosticComponent.calls,
+      DiagnosticStage.signaling,
+      () => signaling.sendSignal(peerId, type, data),
+      classify: (error) => error is TimeoutException
+          ? DiagnosticReason.signalingTimeout
+          : DiagnosticReason.signalingUnavailable,
+    );
+  }
+
+  void _diagnose(
+    DiagnosticEventCode code,
+    DiagnosticStage stage,
+    DiagnosticResult result, {
+    DiagnosticReason reason = DiagnosticReason.none,
+  }) {
+    _diagnostic?.event(
+      code,
+      DiagnosticComponent.calls,
+      stage,
+      result,
+      reason: reason,
+    );
+  }
+
+  Future<void> _waitForSignaling(String purpose) async {
+    final context = _diagnostic;
+    context?.event(
+      DiagnosticEventCode.callSignalingStarted,
+      DiagnosticComponent.calls,
+      DiagnosticStage.signaling,
+      DiagnosticResult.start,
+    );
+    try {
+      await _controlSignalHelper.waitForSignalingReady(purpose);
+      context?.event(
+        DiagnosticEventCode.callSignalingCompleted,
+        DiagnosticComponent.calls,
+        DiagnosticStage.signaling,
+        DiagnosticResult.success,
+      );
+    } catch (error) {
+      _terminalReason = DiagnosticReason.signalingTimeout;
+      context?.event(
+        DiagnosticEventCode.callFailed,
+        DiagnosticComponent.calls,
+        DiagnosticStage.signaling,
+        DiagnosticResult.failed,
+        reason: DiagnosticReason.signalingTimeout,
+        retryable: true,
+      );
+      rethrow;
+    }
+  }
+
   static const Duration _directConnectAttemptTimeoutDuration = Duration(
     seconds: 8,
   );
   static const Duration _turnConnectAttemptTimeoutDuration = Duration(
     seconds: 20,
   );
-  static const Duration _outgoingInviteRetryInterval = Duration(seconds: 4);
-  static const Duration _controlRetryInterval = Duration(seconds: 3);
-  static const int _controlRetryMaxAttempts = 8;
+  static const Duration _defaultOutgoingInviteRetryInterval = Duration(
+    seconds: 4,
+  );
+  static const Duration _defaultControlRetryInterval = Duration(seconds: 3);
+  static const int _defaultControlRetryMaxAttempts = 8;
 
   final String selfPeerId;
   final SignalingService signaling;
@@ -60,6 +142,16 @@ class CallService {
   incomingCallAccessDecision;
   final IncomingInteractionDecision Function(String peerId)?
   outgoingCallAccessDecision;
+  final Future<bool> Function({required String peerId, required String callId})?
+  isIncomingCallEnded;
+  final Future<void> Function({required String peerId, required String callId})?
+  onOutgoingCallEnded;
+  final Future<void> Function({required String peerId, required String callId})?
+  onExpiredIncomingCall;
+  String? _lastOutgoingEndPushCallId;
+  final Duration outgoingInviteRetryInterval;
+  final Duration controlRetryInterval;
+  final int controlRetryMaxAttempts;
   final Connectivity _connectivity = Connectivity();
 
   final StreamController<CallState> _stateController =
@@ -79,7 +171,8 @@ class CallService {
   CallControlReliableSender? _reliableControlSender;
   final CallControlTransport? _callControlTransport;
   static const Duration _pendingRemoteEndTtl = Duration(minutes: 2);
-  static const Duration _incomingInviteMaxAge = Duration(minutes: 2);
+  static const Duration _incomingInviteMaxAge =
+      CallInviteFreshnessPolicy.ringingWindow;
   final RuntimeServersMergeOrchestrator? _serversMergeOrchestrator;
   static const Duration _heartbeatMediaActiveGrace = Duration(seconds: 6);
   late final CallPendingRemoteEndRegistry _pendingRemoteEndedCalls;
@@ -116,6 +209,13 @@ class CallService {
     CallControlTransport? callControlTransport,
     this.incomingCallAccessDecision,
     this.outgoingCallAccessDecision,
+    this.isIncomingCallEnded,
+    this.onOutgoingCallEnded,
+    this.onExpiredIncomingCall,
+    CallProximityPort? proximityPort,
+    this.outgoingInviteRetryInterval = _defaultOutgoingInviteRetryInterval,
+    this.controlRetryInterval = _defaultControlRetryInterval,
+    this.controlRetryMaxAttempts = _defaultControlRetryMaxAttempts,
   }) : _serversMergeOrchestrator = serversMergeOrchestrator,
        _callControlTransport = callControlTransport {
     _logger = CallRuntimeLogger(
@@ -207,7 +307,7 @@ class CallService {
       setPeer: (peer) => _peer = peer,
     );
     _heartbeatController = CallHeartbeatController(
-      sendSignal: signaling.sendSignal,
+      sendSignal: _sendCallSignal,
       isSignalingConnected: () =>
           signaling.connectionStatus == SignalingConnectionStatus.connected,
       onHeartbeatMissed: _handleHeartbeatMissed,
@@ -228,6 +328,7 @@ class CallService {
       streamHasVideo: _streamHasVideo,
     );
     _peerBootstrapController = CallPeerBootstrapController(
+      getDiagnosticContext: () => _diagnostic,
       localPeerId: selfPeerId,
       signaling: signaling,
       turnAllocator: turnAllocator,
@@ -258,7 +359,7 @@ class CallService {
       log: _log,
     );
     _controlSignalRouter = CallControlSignalRouter(
-      sendSignal: signaling.sendSignal,
+      sendSignal: _sendCallSignal,
       isPendingRemoteEndedCall:
           ({required String peerId, required String callId}) =>
               _pendingRemoteEndedCalls.contains(peerId: peerId, callId: callId),
@@ -282,6 +383,17 @@ class CallService {
       onRemoteVideoFlowAck: _remoteControlHandler.handleRemoteVideoFlowAck,
     );
     callControlTransport?.setIncomingHandler(_handleIncomingReliableControl);
+    if (proximityPort != null) {
+      _proximity = CallProximityController(
+        port: proximityPort,
+        getState: () => _state,
+        publishNear: (near) => _emit(_state.copyWith(proximityNear: near)),
+        setSpeaker: (enabled) =>
+            _applySpeakerOn(enabled, preserveExternalRoute: true),
+        setVideo: _setLocalVideoEnabled,
+        log: _log,
+      );
+    }
   }
 
   Stream<CallState> get stateStream => _stateController.stream;
@@ -316,7 +428,7 @@ class CallService {
       inviteMetadata: inviteMetadata,
       resetRuntimeTracking: _resetRuntimeTracking,
       emit: _emit,
-      waitForSignalingReady: _controlSignalHelper.waitForSignalingReady,
+      waitForSignalingReady: _waitForSignaling,
       failAndReset: _terminalLifecycleController.failAndReset,
       setOutgoingTimeout: (timer) {
         _outgoingTimeout?.cancel();
@@ -329,7 +441,7 @@ class CallService {
           await _terminalLifecycleController.endAndReset(status);
         }
       },
-      sendSignal: signaling.sendSignal,
+      sendSignal: _sendCallSignal,
       log: _log,
     );
     if (_state.phase == CallPhase.outgoingRinging &&
@@ -366,26 +478,47 @@ class CallService {
     required String callId,
     CallMediaType mediaType = CallMediaType.audio,
   }) async {
-    final decision = incomingCallAccessDecision?.call(peerId);
-    if (decision != null && decision != IncomingInteractionDecision.allow) {
-      _log(
-        'pushInvite:drop access=${decision.name} peerId=$peerId '
-        'callId=$callId',
-      );
-      return;
-    }
-    _commandHelper.presentIncomingCallFromPush(
-      currentState: _state,
-      peerId: peerId,
-      callId: callId,
-      mediaType: mediaType,
-      isPendingRemoteEndedCall:
-          ({required String peerId, required String callId}) =>
-              _pendingRemoteEndedCalls.contains(peerId: peerId, callId: callId),
-      isExpiredIncomingCall: _inviteFreshnessPolicy.isExpired,
-      resetRuntimeTracking: _resetRuntimeTracking,
-      emit: _emit,
-      log: _log,
+    await _signalTransitionSerializer.serialize(
+      label: 'push:call_invite',
+      action: () async {
+        final isCurrentCall =
+            _state.peerId == peerId &&
+            _state.callId == callId &&
+            !_state.isIdle;
+        if (!isCurrentCall &&
+            await isIncomingCallEnded?.call(peerId: peerId, callId: callId) ==
+                true) {
+          return;
+        }
+        final decision = incomingCallAccessDecision?.call(peerId);
+        if (decision != null && decision != IncomingInteractionDecision.allow) {
+          _log(
+            'pushInvite:drop access=${decision.name} peerId=$peerId '
+            'callId=$callId',
+          );
+          return;
+        }
+        if (!isCurrentCall && _inviteFreshnessPolicy.isExpired(callId)) {
+          await onExpiredIncomingCall?.call(peerId: peerId, callId: callId);
+          return;
+        }
+        _commandHelper.presentIncomingCallFromPush(
+          currentState: _state,
+          peerId: peerId,
+          callId: callId,
+          mediaType: mediaType,
+          isPendingRemoteEndedCall:
+              ({required String peerId, required String callId}) =>
+                  _pendingRemoteEndedCalls.contains(
+                    peerId: peerId,
+                    callId: callId,
+                  ),
+          isExpiredIncomingCall: _inviteFreshnessPolicy.isExpired,
+          resetRuntimeTracking: _resetRuntimeTracking,
+          emit: _emit,
+          log: _log,
+        );
+      },
     );
   }
 
@@ -432,9 +565,9 @@ class CallService {
       currentState: _state,
       resetRuntimeTracking: _resetRuntimeTracking,
       emit: _emit,
-      waitForSignalingReady: _controlSignalHelper.waitForSignalingReady,
+      waitForSignalingReady: _waitForSignaling,
       waitForRuntimeEnrichment: _waitForIncomingRuntimeEnrichment,
-      sendSignal: signaling.sendSignal,
+      sendSignal: _sendCallSignal,
       getActiveMediaType: () => _activeMediaType,
       log: _log,
     );
@@ -445,6 +578,9 @@ class CallService {
 
   Future<void> rejectIncomingCall() async {
     final incomingState = _state;
+    if (incomingState.isIncoming) {
+      _terminalReason = DiagnosticReason.localRejected;
+    }
     await _commandHelper.rejectIncomingCall(
       currentState: _state,
       sendDetachedSignal: _controlSignalHelper.sendDetached,
@@ -471,6 +607,9 @@ class CallService {
 
   Future<void> endCall() async {
     final stateBeforeEnd = _state;
+    if (stateBeforeEnd.isBusy) {
+      _terminalReason = DiagnosticReason.localCancelled;
+    }
     await _commandHelper.endCall(
       currentState: _state,
       sendDetachedSignal: _controlSignalHelper.sendDetached,
@@ -499,6 +638,9 @@ class CallService {
     required String peerId,
     required String callId,
   }) async {
+    if (_matchesCurrentCall(peerId, callId)) {
+      _terminalReason = DiagnosticReason.remoteCancelled;
+    }
     await _commandHelper.endCallFromRemotePush(
       currentState: _state,
       peerId: peerId,
@@ -521,14 +663,35 @@ class CallService {
   }
 
   Future<void> setSpeakerOn(bool enabled) async {
-    await _peer?.setSpeakerOn(enabled);
-    _emit(_stateFactoryHelper.applySpeakerOn(_state, enabled));
+    _proximity?.rememberSpeakerPreference(enabled);
+    await _applySpeakerOn((_proximity?.nearEar ?? false) ? false : enabled);
+  }
+
+  Future<void> _applySpeakerOn(
+    bool enabled, {
+    bool preserveExternalRoute = false,
+  }) async {
+    final peer = _peer;
+    final callId = _state.callId;
+    await peer?.setSpeakerOn(
+      enabled,
+      preserveExternalRoute: preserveExternalRoute,
+    );
+    if (!_disposed && _state.callId == callId && identical(_peer, peer)) {
+      _emit(_stateFactoryHelper.applySpeakerOn(_state, enabled));
+    }
   }
 
   Future<void> toggleVideo() async {
+    if (_proximity?.nearEar ?? false) return;
+    _proximity?.rememberVideoPreference(!_state.localVideoEnabled);
+    await _setLocalVideoEnabled(!_state.localVideoEnabled);
+  }
+
+  Future<void> _setLocalVideoEnabled(bool targetEnabled) async {
     if (_state.isIdle ||
         _state.isIncoming ||
-        !_state.isActive ||
+        !(_state.isActive || _state.isRecovering) ||
         _state.videoToggleInProgress) {
       return;
     }
@@ -538,7 +701,8 @@ class CallService {
       return;
     }
 
-    final targetEnabled = !_state.localVideoEnabled;
+    if (_state.localVideoEnabled == targetEnabled) return;
+    final callId = _state.callId;
     _emit(
       _stateFactoryHelper.videoToggleStarted(
         currentState: _state,
@@ -546,7 +710,13 @@ class CallService {
       ),
     );
     try {
-      final nextMediaType = await peer.toggleVideo();
+      final nextMediaType = targetEnabled
+          ? CallMediaType.video
+          : CallMediaType.audio;
+      await peer.setMediaType(nextMediaType, reason: 'local video preference');
+      if (_disposed || _state.callId != callId || !identical(_peer, peer)) {
+        return;
+      }
       _emit(
         _stateFactoryHelper.videoToggleSucceeded(
           currentState: _state,
@@ -554,6 +724,9 @@ class CallService {
         ),
       );
     } catch (error) {
+      if (_disposed || _state.callId != callId || !identical(_peer, peer)) {
+        return;
+      }
       _emit(
         _stateFactoryHelper.videoToggleFailed(
           currentState: _state,
@@ -589,20 +762,62 @@ class CallService {
   }
 
   Future<void> handleControlSignal(SignalingMessage message) async {
-    if (message.type == 'call_invite') {
-      final decision = incomingCallAccessDecision?.call(message.fromPeerId);
-      if (decision != null && decision != IncomingInteractionDecision.allow) {
-        _log(
-          'invite:drop access=${decision.name} peerId=${message.fromPeerId} '
-          'callId=${message.data['callId']}',
-        );
-        return;
-      }
-    }
     await _signalTransitionSerializer.serialize(
       label: 'control:${message.type}',
       action: () async {
+        if (message.type == 'call_invite') {
+          final callId = message.data['callId']?.toString() ?? '';
+          final isCurrentCall =
+              _state.peerId == message.fromPeerId &&
+              _state.callId == callId &&
+              !_state.isIdle;
+          if (!isCurrentCall &&
+              await isIncomingCallEnded?.call(
+                    peerId: message.fromPeerId,
+                    callId: callId,
+                  ) ==
+                  true) {
+            return;
+          }
+          final decision = incomingCallAccessDecision?.call(message.fromPeerId);
+          if (decision != null &&
+              decision != IncomingInteractionDecision.allow) {
+            _log(
+              'invite:drop access=${decision.name} peerId=${message.fromPeerId} '
+              'callId=${message.data['callId']}',
+            );
+            return;
+          }
+          if (!isCurrentCall && _inviteFreshnessPolicy.isExpired(callId)) {
+            await onExpiredIncomingCall?.call(
+              peerId: message.fromPeerId,
+              callId: callId,
+            );
+            return;
+          }
+        }
+
         try {
+          if (_matchesCurrentCall(
+            message.fromPeerId,
+            message.data['callId']?.toString() ?? '',
+          )) {
+            final reason = switch (message.type) {
+              'call_reject' => DiagnosticReason.remoteRejected,
+              'call_end' => DiagnosticReason.remoteCancelled,
+              _ => DiagnosticReason.none,
+            };
+            if (reason != DiagnosticReason.none) _terminalReason = reason;
+            if (reason != DiagnosticReason.none ||
+                message.type == 'call_accept') {
+              _diagnose(
+                DiagnosticEventCode.callRemoteResponse,
+                DiagnosticStage.signaling,
+                DiagnosticResult.success,
+                reason: reason,
+              );
+            }
+          }
           await _controlSignalRouter.handle(
             currentState: _state,
             message: message,
@@ -687,6 +902,9 @@ class CallService {
   }
 
   Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    await _proximity?.dispose();
     _heartbeatController.stop();
     _outgoingTimeout?.cancel();
     _cancelOutgoingInviteRetry();
@@ -712,7 +930,14 @@ class CallService {
   }
 
   Future<TransportMode> _preferredInitialMode() async {
-    return _connectionOrchestrator.preferredInitialMode();
+    final context = _diagnostic;
+    if (context == null) return _connectionOrchestrator.preferredInitialMode();
+    return context.trace(
+      DiagnosticEventCode.turnSelection,
+      DiagnosticComponent.calls,
+      DiagnosticStage.ice,
+      _connectionOrchestrator.preferredInitialMode,
+    );
   }
 
   Future<AudioCallPeer?> _ensurePeerForIncomingSignal({
@@ -731,11 +956,77 @@ class CallService {
   }
 
   void _emit(CallState next) {
+    if (_disposed) return;
+    if (!next.isBusy && next.proximityNear) {
+      next = next.copyWith(proximityNear: false);
+    }
     final previous = _state;
     if (_sameState(previous, next)) {
       return;
     }
+    if (next.isBusy && (!previous.isBusy || previous.callId != next.callId)) {
+      _diagnostic = AppFileLogger.newContext;
+      _terminalReason = DiagnosticReason.none;
+      _diagnose(
+        DiagnosticEventCode.callStarted,
+        DiagnosticStage.operation,
+        DiagnosticResult.start,
+      );
+    }
+    if (previous.phase != next.phase) {
+      switch (next.phase) {
+        case CallPhase.active:
+          _diagnose(
+            DiagnosticEventCode.callMediaStarted,
+            DiagnosticStage.media,
+            DiagnosticResult.success,
+          );
+        case CallPhase.recovering:
+          _diagnose(
+            DiagnosticEventCode.callRecovery,
+            DiagnosticStage.recovery,
+            DiagnosticResult.start,
+          );
+        case CallPhase.failed:
+          _diagnose(
+            DiagnosticEventCode.callFailed,
+            DiagnosticStage.completion,
+            DiagnosticResult.failed,
+            reason: _terminalReason == DiagnosticReason.none
+                ? DiagnosticReason.unclassifiedError
+                : _terminalReason,
+          );
+        case CallPhase.ended:
+          _diagnose(
+            DiagnosticEventCode.callEnded,
+            DiagnosticStage.completion,
+            DiagnosticResult.success,
+            reason: _terminalReason,
+          );
+        case CallPhase.idle:
+          _diagnostic = null;
+        default:
+          break;
+      }
+    }
     _state = next;
+    _proximity?.sync(next);
+    final endedCallback = onOutgoingCallEnded;
+    if (endedCallback != null &&
+        next.direction == CallDirection.outgoing &&
+        (next.phase == CallPhase.ended || next.phase == CallPhase.failed) &&
+        next.peerId != null &&
+        next.callId != null &&
+        _lastOutgoingEndPushCallId != next.callId) {
+      _lastOutgoingEndPushCallId = next.callId;
+      unawaited(
+        Future<void>.sync(
+          () => endedCallback(peerId: next.peerId!, callId: next.callId!),
+        ).catchError((Object error) {
+          _log('push:terminal failed category=${error.runtimeType}');
+        }),
+      );
+    }
     if (!next.isIdle &&
         next.callId != null &&
         (previous.callId == null || previous.callId != next.callId)) {
@@ -781,6 +1072,7 @@ class CallService {
         left.mediaType == right.mediaType &&
         left.isMuted == right.isMuted &&
         left.speakerOn == right.speakerOn &&
+        left.proximityNear == right.proximityNear &&
         left.transportMode == right.transportMode &&
         left.transportLabel == right.transportLabel &&
         left.debugStatus == right.debugStatus &&
@@ -813,6 +1105,7 @@ class CallService {
         previous.mediaType == next.mediaType &&
         previous.isMuted == next.isMuted &&
         previous.speakerOn == next.speakerOn &&
+        previous.proximityNear == next.proximityNear &&
         previous.transportMode == next.transportMode &&
         previous.transportLabel == next.transportLabel &&
         previous.debugStatus == next.debugStatus &&
@@ -868,7 +1161,7 @@ class CallService {
     final mediaType = _state.mediaType;
     final metadata = Map<String, dynamic>.from(inviteMetadata);
     _outgoingInviteRetryTimer = Timer.periodic(
-      _outgoingInviteRetryInterval,
+      outgoingInviteRetryInterval,
       (_) => unawaited(
         _sendOutgoingInviteRetry(
           peerId: peerId,
@@ -891,7 +1184,7 @@ class CallService {
   }) {
     _cancelIncomingAcceptRetry();
     var attempts = 0;
-    _incomingAcceptRetryTimer = Timer.periodic(_controlRetryInterval, (timer) {
+    _incomingAcceptRetryTimer = Timer.periodic(controlRetryInterval, (timer) {
       if (_state.peerId != peerId ||
           _state.callId != callId ||
           _state.direction != CallDirection.incoming ||
@@ -903,7 +1196,7 @@ class CallService {
         return;
       }
       attempts += 1;
-      if (attempts > _controlRetryMaxAttempts) {
+      if (attempts > controlRetryMaxAttempts) {
         timer.cancel();
         if (identical(_incomingAcceptRetryTimer, timer)) {
           _incomingAcceptRetryTimer = null;
@@ -940,9 +1233,9 @@ class CallService {
   }) {
     _cancelTerminalControlRetry();
     var attempts = 0;
-    _terminalControlRetryTimer = Timer.periodic(_controlRetryInterval, (timer) {
+    _terminalControlRetryTimer = Timer.periodic(controlRetryInterval, (timer) {
       attempts += 1;
-      if (attempts > _controlRetryMaxAttempts) {
+      if (attempts > controlRetryMaxAttempts) {
         timer.cancel();
         if (identical(_terminalControlRetryTimer, timer)) {
           _terminalControlRetryTimer = null;

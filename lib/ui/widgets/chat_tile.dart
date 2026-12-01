@@ -11,10 +11,13 @@ import '../localization/app_strings.dart';
 import '../theme/app_theme.dart';
 import 'compact_card_tile_styles.dart';
 import 'swipe_delete_tile.dart';
+import 'chat_timestamp_formatter.dart';
 
 class ChatTile extends StatelessWidget {
   final Chat chat;
-  final Message? Function()? preview;
+  final Message? preview;
+  final int? unreadCount;
+  final String? displayName;
   final VoidCallback onTap;
   final Future<bool> Function() onDeleteRequested;
   final Widget? avatar;
@@ -23,6 +26,8 @@ class ChatTile extends StatelessWidget {
     super.key,
     required this.chat,
     this.preview,
+    this.unreadCount,
+    this.displayName,
     required this.onTap,
     required this.onDeleteRequested,
     this.avatar,
@@ -30,11 +35,12 @@ class ChatTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final lastMessage = preview != null ? preview!() : chat.lastMessage;
+    final lastMessage = preview ?? chat.lastMessage;
     final last = lastMessage?.text ?? '';
+    final name = displayName ?? chat.name;
     final theme = Theme.of(context);
     final strings = context.strings;
-    final unreadCount = chat.unreadCount;
+    final currentUnreadCount = unreadCount ?? chat.unreadCount;
 
     return SwipeDeleteTile(
       borderRadius: BorderRadius.circular(CompactCardTileStyles.tileRadius),
@@ -61,7 +67,7 @@ class ChatTile extends StatelessWidget {
                     ),
                     alignment: Alignment.center,
                     child: Text(
-                      chat.name.isEmpty ? '?' : chat.name[0].toUpperCase(),
+                      name.isEmpty ? '?' : name[0].toUpperCase(),
                       style: theme.textTheme.titleMedium?.copyWith(
                         color: AppTheme.accent,
                       ),
@@ -78,7 +84,7 @@ class ChatTile extends StatelessWidget {
                     children: [
                       Expanded(
                         child: Text(
-                          chat.name,
+                          name,
                           style: theme.textTheme.titleMedium,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -101,9 +107,9 @@ class ChatTile extends StatelessWidget {
                           style: theme.textTheme.bodyMedium,
                         ),
                       ),
-                      if (unreadCount > 0) ...[
+                      if (currentUnreadCount > 0) ...[
                         const SizedBox(width: 8),
-                        _UnreadBadge(unreadCount: unreadCount),
+                        _UnreadBadge(unreadCount: currentUnreadCount),
                       ],
                     ],
                   ),
@@ -142,7 +148,7 @@ class _ChatLastMessageMeta extends StatelessWidget {
           const SizedBox(width: 4),
         ],
         Text(
-          _formatChatTimestamp(message.timestamp),
+          formatChatTimestamp(message.timestamp),
           style: theme.textTheme.labelSmall?.copyWith(
             color: AppTheme.muted,
             fontWeight: FontWeight.w600,
@@ -215,19 +221,3 @@ class _UnreadBadge extends StatelessWidget {
     );
   }
 }
-
-String _formatChatTimestamp(DateTime timestamp) {
-  final local = timestamp.toLocal();
-  final now = DateTime.now();
-  if (local.year == now.year &&
-      local.month == now.month &&
-      local.day == now.day) {
-    return '${_two(local.hour)}:${_two(local.minute)}';
-  }
-  if (local.year == now.year) {
-    return '${_two(local.day)}:${_two(local.month)}';
-  }
-  return '${_two(local.day)}:${_two(local.month)}:${_two(local.year % 100)}';
-}
-
-String _two(int value) => value.toString().padLeft(2, '0');

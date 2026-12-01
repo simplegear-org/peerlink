@@ -11,6 +11,7 @@ import 'package:peerlink/core/runtime/app_file_logger.dart';
 
 import 'bootstrap_signaling_models.dart';
 import 'bootstrap_signaling_service.dart';
+import '../runtime/server_availability.dart';
 import 'signaling_message.dart';
 import 'signaling_service.dart';
 
@@ -46,10 +47,15 @@ class MultiBootstrapSignalingService implements SignalingService {
 
   final Set<String> _seenSignals = <String>{};
   final List<String> _configuredEndpoints = <String>[];
+  final List<String> _knownEndpoints = <String>[];
+  List<String> Function(List<String> endpoints)? _routingCandidates;
+  bool _forceRoutingRefresh = false;
 
   SignalingConnectionStatus _status = SignalingConnectionStatus.disconnected;
   String? _lastError;
   int _logSeq = 0;
+  void Function(String endpoint, ServerAvailability availability)?
+  _availabilityReporter;
 
   MultiBootstrapSignalingService(
     this._selfPeerId, {
@@ -114,6 +120,27 @@ class MultiBootstrapSignalingService implements SignalingService {
     return targeted;
   }
 
+  void setAvailabilityReporter(
+    void Function(String endpoint, ServerAvailability availability)? reporter,
+  ) {
+    _availabilityReporter = reporter;
+  }
+
+  void setRoutingCandidatesProvider(
+    List<String> Function(List<String> endpoints)? provider,
+  ) {
+    _routingCandidates = provider;
+  }
+
+  Future<void> refreshRoutingCandidates() async {
+    _forceRoutingRefresh = true;
+    try {
+      await configureServers(_knownEndpoints);
+    } finally {
+      _forceRoutingRefresh = false;
+    }
+  }
+
   @override
   Future<void> setServer(String endpoint) async {
     await configureServers(<String>[endpoint]);
@@ -121,17 +148,25 @@ class MultiBootstrapSignalingService implements SignalingService {
 
   @override
   Future<void> configureServers(List<String> endpoints) async {
-    final normalized = <String>[];
+    final known = <String>[];
     final seen = <String>{};
     for (final item in endpoints) {
       final endpoint = item.trim();
       if (endpoint.isEmpty || !seen.add(endpoint)) {
         continue;
       }
-      normalized.add(endpoint);
+      known.add(endpoint);
     }
 
-    if (_sameConfiguredEndpoints(normalized)) {
+    _knownEndpoints
+      ..clear()
+      ..addAll(known);
+    final normalized =
+        (_routingCandidates?.call(List<String>.from(known)) ?? known)
+            .where((endpoint) => known.contains(endpoint))
+            .toList(growable: false);
+
+    if (!_forceRoutingRefresh && _sameConfiguredEndpoints(normalized)) {
       _log(
         'configure:skip unchanged instance=$instanceId endpoints=${normalized.join(",")}',
       );
@@ -274,6 +309,23 @@ class MultiBootstrapSignalingService implements SignalingService {
     });
     _statusSubs[endpoint] = service.connectionStatusStream.listen((status) {
       _statusByEndpoint[endpoint] = status;
+      if (status == SignalingConnectionStatus.connected) {
+        _availabilityReporter?.call(
+          endpoint,
+          ServerAvailability.available(checkedAt: DateTime.now()),
+        );
+      } else if (status == SignalingConnectionStatus.error) {
+        _availabilityReporter?.call(
+          endpoint,
+          ServerAvailability.unavailable(
+            error: 'bootstrap_connect_failed',
+            checkedAt: DateTime.now(),
+          ),
+        );
+      }
+      if (_routingCandidates != null) {
+        unawaited(refreshRoutingCandidates());
+      }
       _emitStatus();
     });
     _errorSubs[endpoint] = service.lastErrorStream.listen((error) {

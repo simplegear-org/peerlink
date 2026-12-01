@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:peerlink/core/calls/call_models.dart';
@@ -162,7 +163,14 @@ _buildHarness() async {
     signatures: SignatureService(),
   );
   final relayClient = HttpRelayClient(servers: const <String>[]);
-  final settingsStorage = StorageService();
+  final root = await Directory.systemTemp.createTemp('mesh-node-smoke-');
+  addTearDown(() async {
+    await StorageService.resetForTesting();
+    await root.delete(recursive: true);
+  });
+  final settingsStorage = StorageService(
+    rootDirectoryResolver: () async => root,
+  );
   await settingsStorage.init();
   final settings = settingsStorage.getSettings();
   await settings.clear();

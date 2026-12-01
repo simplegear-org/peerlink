@@ -5,6 +5,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'package:peerlink/core/messaging/chat_service.dart';
+import 'package:peerlink/core/security/group_key_service.dart';
+import 'package:peerlink/core/security/group_key_version_hint.dart';
+import 'chat_outbound_codec.dart';
 import 'package:peerlink/core/runtime/account_membership_update_payload.dart';
 import 'package:peerlink/core/runtime/account_pairing_payload.dart';
 import 'package:peerlink/features/chat/application/chat_controller_models.dart';
@@ -55,6 +58,32 @@ class ChatInboundClassifier {
   });
 
   IncomingChatDispatch classifyIncomingMessage(ChatMessage msg) {
+    if (msg.kind == 'groupKeyAck' ||
+        msg.text.startsWith(ChatOutboundCodec.groupKeyAckPrefix)) {
+      final raw = ChatOutboundCodec.decodeGroupKeyAck(msg.text);
+      if (msg.kind != 'groupKeyAck' ||
+          raw == null ||
+          raw['type'] != 'group_key_ack' ||
+          raw['v'] != 1) {
+        return const IncomingIgnoredDispatch();
+      }
+      final id = raw['groupId'],
+          sender = raw['senderPeerId'],
+          fp = raw['keyFingerprint'],
+          version = raw['keyVersion'];
+      if (id is! String ||
+          id.isEmpty ||
+          sender is! String ||
+          sender.isEmpty ||
+          fp is! String ||
+          fp.length != 64 ||
+          !RegExp(r'^[a-f0-9]+$').hasMatch(fp) ||
+          version is! int ||
+          parseGroupKeyVersionHint(version) == null) {
+        return const IncomingIgnoredDispatch();
+      }
+      return IncomingGroupKeyAckDispatch(id, version, fp, sender);
+    }
     if (msg.kind == 'delete') {
       return const IncomingDeleteDispatch();
     }
@@ -279,16 +308,22 @@ class ChatInboundClassifier {
     final updatedAtMs = rawUpdatedAtMs is int
         ? rawUpdatedAtMs
         : int.tryParse('${rawUpdatedAtMs ?? ''}');
+    final rawRevision = raw['avatarRevision'];
+    final avatarRevision = rawRevision is int
+        ? rawRevision
+        : int.tryParse('${rawRevision ?? ''}');
     return IncomingGroupMembersPayload(
       groupId: groupId,
       groupName: (raw['groupName'] as String? ?? '').trim(),
       ownerPeerId: (raw['ownerPeerId'] as String? ?? '').trim(),
       action: (raw['action'] as String? ?? '').trim(),
       memberPeerIds: _readStringList(rawMembers),
+      adminPeerIds: _readStringList(raw['adminPeerIds']),
       changedPeerIds: _readStringList(raw['changedPeerIds']),
       avatarBlobId: (raw['avatarBlobId'] as String?)?.trim(),
       avatarMimeType: (raw['avatarMimeType'] as String?)?.trim(),
       avatarUpdatedAtMs: updatedAtMs,
+      avatarRevision: avatarRevision,
       raw: raw,
     );
   }
@@ -303,9 +338,10 @@ class ChatInboundClassifier {
     if (groupId.isEmpty || groupKey.isEmpty) {
       return null;
     }
-    final keyVersion = raw['keyVersion'] is int
-        ? raw['keyVersion'] as int
-        : int.tryParse('${raw['keyVersion']}') ?? 1;
+    final keyVersion = raw.containsKey('keyVersion')
+        ? parseGroupKeyVersionHint(raw['keyVersion'])
+        : 1;
+    if (keyVersion == null) return null;
     return IncomingGroupKeyPayload(
       groupId: groupId,
       groupKey: groupKey,
@@ -323,6 +359,28 @@ class ChatInboundClassifier {
     final ownerPeerId = (raw['ownerPeerId'] as String? ?? '').trim();
     final requesterPeerId = (raw['requesterPeerId'] as String? ?? '').trim();
     final failedMessageId = (raw['failedMessageId'] as String? ?? '').trim();
+    final currentKeyVersion = raw['currentKeyVersion'];
+    final requested = raw['requestedKeyVersion'];
+    if (raw.containsKey('requestedKeyVersion') &&
+        (requested is! int || parseGroupKeyVersionHint(requested) == null)) {
+      return null;
+    }
+    final failedSender = raw['failedSenderPeerId'];
+    final fingerprint = raw['currentKeyFingerprint'];
+    if (currentKeyVersion != null &&
+        (currentKeyVersion is! int ||
+            currentKeyVersion < 0 ||
+            currentKeyVersion >= GroupKeyService.maxSafeKeyVersion)) {
+      return null;
+    }
+    if (fingerprint != null &&
+        (fingerprint is! String ||
+            fingerprint.length != 64 ||
+            !RegExp(r'^[a-f0-9]+$').hasMatch(fingerprint) ||
+            currentKeyVersion == null ||
+            currentKeyVersion == 0)) {
+      return null;
+    }
     if (groupId.isEmpty || ownerPeerId.isEmpty || requesterPeerId.isEmpty) {
       return null;
     }
@@ -331,6 +389,10 @@ class ChatInboundClassifier {
       ownerPeerId: ownerPeerId,
       requesterPeerId: requesterPeerId,
       failedMessageId: failedMessageId,
+      currentKeyVersion: currentKeyVersion as int?,
+      requestedKeyVersion: requested as int?,
+      failedSenderPeerId: failedSender is String ? failedSender.trim() : null,
+      currentKeyFingerprint: fingerprint as String?,
       raw: raw,
     );
   }

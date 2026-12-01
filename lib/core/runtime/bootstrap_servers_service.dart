@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import 'server_endpoint_normalizer.dart';
 import 'dart:io';
 
 import '../node/node_capability_apis.dart';
@@ -12,6 +13,7 @@ import 'server_availability.dart';
 import 'server_availability_poller.dart';
 import 'server_availability_provider.dart';
 import 'server_runtime_utils.dart';
+import 'server_health_probe_worker.dart';
 import 'storage_service.dart';
 
 typedef BootstrapWebSocketConnector =
@@ -24,6 +26,7 @@ class BootstrapServersService implements ServerAvailabilityProvider {
   final NetworkApi facade;
   final StorageService storage;
   final BootstrapWebSocketConnector _webSocketConnector;
+  final bool _runProbesOnWorkerIsolate;
   final Duration _probeTimeout;
   late final ServerAvailabilityPoller _poller;
 
@@ -39,6 +42,7 @@ class BootstrapServersService implements ServerAvailabilityProvider {
            webSocketConnector ??
            ((url, {customClient}) =>
                WebSocket.connect(url, customClient: customClient)),
+       _runProbesOnWorkerIsolate = webSocketConnector == null,
        _probeTimeout = probeTimeout {
     _poller = ServerAvailabilityPoller(
       providerKey: providerKey,
@@ -49,7 +53,7 @@ class BootstrapServersService implements ServerAvailabilityProvider {
     );
   }
 
-  SecureStorageBox get _settings => storage.getSettings();
+  ApplicationStateBox get _settings => storage.getSettings();
 
   @override
   String get providerKey => 'bootstrap';
@@ -57,11 +61,16 @@ class BootstrapServersService implements ServerAvailabilityProvider {
   @override
   List<String> get serverKeys => List<String>.unmodifiable(endpoints);
 
-  @override
-  Future<void> initialize() async {
+  /// Restores durable configuration without probes or runtime operations.
+  void restoreLocal() {
     endpoints
       ..clear()
       ..addAll(_load());
+  }
+
+  @override
+  Future<void> initialize() async {
+    restoreLocal();
     _poller.syncKeys();
     await facade.configureBootstrapServers(endpoints);
     _poller.start();
@@ -138,6 +147,10 @@ class BootstrapServersService implements ServerAvailabilityProvider {
     await _poller.refreshAvailability();
   }
 
+  void pauseProbing() => _poller.pause();
+
+  void resumeProbing() => _poller.resume();
+
   @override
   void dispose() {
     _disposed = true;
@@ -160,35 +173,8 @@ class BootstrapServersService implements ServerAvailabilityProvider {
     await _settings.put(_storageKey, List<String>.from(endpoints));
   }
 
-  static String normalizeEndpoint(String input) {
-    final raw = input.trim();
-    if (raw.isEmpty) {
-      return '';
-    }
-
-    final candidate = raw.contains('://') ? raw : '//$raw';
-    final uri = Uri.tryParse(candidate);
-    if (uri == null) {
-      return '';
-    }
-
-    final host = uri.host.trim();
-    if (host.isEmpty ||
-        uri.userInfo.isNotEmpty ||
-        (uri.path.isNotEmpty && uri.path != '/') ||
-        uri.query.isNotEmpty ||
-        uri.fragment.isNotEmpty) {
-      return '';
-    }
-
-    final scheme = _shouldUseSecureScheme(host) ? 'wss' : 'ws';
-    final buffer = StringBuffer()..write('$scheme://');
-    ServerRuntimeUtils.writeUriHost(buffer, host);
-    if (uri.hasPort) {
-      buffer.write(':${uri.port}');
-    }
-    return buffer.toString();
-  }
+  static String normalizeEndpoint(String input) =>
+      ServerEndpointNormalizer.normalizeBootstrap(input);
 
   Future<ServerAvailability> _probeEndpoint(String endpoint) async {
     final trimmed = endpoint.trim();
@@ -205,6 +191,20 @@ class BootstrapServersService implements ServerAvailabilityProvider {
         error: 'некорректный адрес',
         checkedAt: DateTime.now(),
       );
+    }
+
+    if (_runProbesOnWorkerIsolate) {
+      final result = await runServerHealthProbeInWorker(
+        kind: ServerHealthProbeKind.bootstrap,
+        endpoint: trimmed,
+        timeout: _probeTimeout,
+      );
+      return result.available
+          ? ServerAvailability.available(checkedAt: DateTime.now())
+          : ServerAvailability.unavailable(
+              error: result.error ?? 'bootstrap probe failed',
+              checkedAt: DateTime.now(),
+            );
     }
 
     final client = HttpClient();
@@ -299,44 +299,5 @@ class BootstrapServersService implements ServerAvailabilityProvider {
       );
     }
     return const ServerAvailability.unknown();
-  }
-
-  static bool _shouldUseSecureScheme(String host) {
-    if (host.isEmpty) {
-      return true;
-    }
-    if (host.toLowerCase() == 'localhost') {
-      return false;
-    }
-
-    final address = InternetAddress.tryParse(host);
-    if (address == null) {
-      return true;
-    }
-
-    if (address.type == InternetAddressType.IPv4) {
-      final octets = address.rawAddress;
-      if (octets.length == 4) {
-        final first = octets[0];
-        final second = octets[1];
-        if (first == 10 ||
-            first == 127 ||
-            (first == 172 && second >= 16 && second <= 31) ||
-            (first == 192 && second == 168) ||
-            (first == 169 && second == 254)) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    final normalized = address.address.toLowerCase();
-    if (normalized == '::1' ||
-        normalized.startsWith('fc') ||
-        normalized.startsWith('fd') ||
-        normalized.startsWith('fe80:')) {
-      return false;
-    }
-    return true;
   }
 }

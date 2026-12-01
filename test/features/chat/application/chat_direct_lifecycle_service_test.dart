@@ -4,6 +4,39 @@ import 'package:peerlink/features/chat/application/chat_runtime_api.dart';
 import 'package:peerlink/features/chat/domain/chat.dart';
 
 void main() {
+  test(
+    'rejects blank/self IDs before mutation and normalizes remote ID',
+    () async {
+      final chats = <String, Chat>{};
+      final service = ChatDirectLifecycleService(
+        facade: _FakeChatRuntime(),
+        chats: chats,
+        contactNameFor: (peerId, {fallback}) => fallback ?? peerId,
+        persistChatSummary: (_) async {},
+        schedulePersistChatSummary: (_) {},
+        notifyMessageUpdated: (_) {},
+        setStatus: (_, status, {error}) {},
+      );
+      for (final peer in [' ', 'local-peer', ' local-peer ']) {
+        expect(() => service.ensureChat(peer), throwsArgumentError);
+        expect(() => service.openChat(peer, 'name'), throwsArgumentError);
+        await expectLater(
+          service.createDirectChat(peerId: peer),
+          throwsArgumentError,
+        );
+        await expectLater(service.connect(peer), throwsArgumentError);
+      }
+      expect(chats, isEmpty);
+      expect(service.ensureChat(' peer-a ').peerId, 'peer-a');
+      expect(service.ensureChat('group:local-peer').isGroup, isTrue);
+      // Another device of this account has a distinct peer ID and is allowed.
+      expect(
+        service.ensureChat('other-local-device').peerId,
+        'other-local-device',
+      );
+    },
+  );
+
   test('creates one direct chat and reuses it when opened again', () async {
     final chats = <String, Chat>{};
     final persisted = <Chat>[];

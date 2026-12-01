@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'package:flutter/material.dart';
+import 'dart:async';
 
 import '../../features/profile/application/avatar_service.dart';
 import '../../features/profile/application/peer_profile_read_model.dart';
@@ -41,6 +42,20 @@ class PeerProfileScreen extends StatefulWidget {
 
 class _PeerProfileScreenState extends State<PeerProfileScreen> {
   bool _addingContact = false;
+  StreamSubscription<String>? _nameSubscription;
+  @override
+  void initState() {
+    super.initState();
+    _nameSubscription = widget.profile.updatesStream.listen((peerId) {
+      if (mounted && peerId == widget.peerId) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _nameSubscription?.cancel();
+    super.dispose();
+  }
 
   Future<void> _addContact() async {
     final action = widget.onAddContact;
@@ -72,7 +87,7 @@ class _PeerProfileScreenState extends State<PeerProfileScreen> {
               displayName: peer.preferredDisplayName,
               avatarService: widget.avatarService,
               size: avatarSize,
-              circular: false,
+              borderRadius: 22,
               imageFit: BoxFit.contain,
               fallbackSize: 112,
             ),
@@ -83,6 +98,22 @@ class _PeerProfileScreenState extends State<PeerProfileScreen> {
             textAlign: TextAlign.center,
             style: theme.textTheme.headlineSmall?.copyWith(
               fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 20),
+          Text(
+            strings.username,
+            style: theme.textTheme.titleMedium?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            peer.usernameDisplayName.isEmpty
+                ? strings.notSpecified
+                : peer.usernameDisplayName,
+            style: theme.textTheme.bodyLarge?.copyWith(
+              color: peer.usernameDisplayName.isEmpty ? AppTheme.muted : null,
             ),
           ),
           const SizedBox(height: 28),

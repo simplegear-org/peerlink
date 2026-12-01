@@ -185,10 +185,13 @@ class _SettingsIdentitySectionState extends State<SettingsIdentitySection> {
             children: [
               InkWell(
                 onTap: () => widget.onShowAvatarActions(),
-                borderRadius: BorderRadius.circular(999),
+                borderRadius: BorderRadius.circular(8),
                 child: PeerAvatar(
                   peerId: controller.peerId,
-                  displayName: controller.peerId,
+                  displayName: controller.peerDisplayName(
+                    controller.peerId,
+                    profileNameHint: widget.profileMetadata.displayName,
+                  ),
                   avatarService: widget.avatarService,
                   size: 56,
                   showInitialWhenNoAvatar: false,

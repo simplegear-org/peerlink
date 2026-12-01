@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:typed_data';
+import 'dart:isolate';
 import 'package:cryptography/cryptography.dart';
 
 class SessionCrypto {
@@ -24,6 +25,23 @@ class SessionCrypto {
   }
 
   Future<Uint8List> encrypt(Uint8List message, SecretKey key) async {
+    if (message.length >= 256 * 1024) {
+      final keyBytes = await key.extractBytes();
+      final input = TransferableTypedData.fromList([message]);
+      final output = await Isolate.run(
+        () async => TransferableTypedData.fromList([
+          await SessionCrypto()._encrypt(
+            input.materialize().asUint8List(),
+            SecretKey(keyBytes),
+          ),
+        ]),
+      );
+      return output.materialize().asUint8List();
+    }
+    return _encrypt(message, key);
+  }
+
+  Future<Uint8List> _encrypt(Uint8List message, SecretKey key) async {
     final nonce = _aes.newNonce();
 
     final encrypted = await _aes.encrypt(message, secretKey: key, nonce: nonce);
@@ -48,6 +66,23 @@ class SessionCrypto {
   }
 
   Future<Uint8List> decrypt(Uint8List data, SecretKey key) async {
+    if (data.length >= 256 * 1024) {
+      final keyBytes = await key.extractBytes();
+      final input = TransferableTypedData.fromList([data]);
+      final output = await Isolate.run(
+        () async => TransferableTypedData.fromList([
+          await SessionCrypto()._decrypt(
+            input.materialize().asUint8List(),
+            SecretKey(keyBytes),
+          ),
+        ]),
+      );
+      return output.materialize().asUint8List();
+    }
+    return _decrypt(data, key);
+  }
+
+  Future<Uint8List> _decrypt(Uint8List data, SecretKey key) async {
     final nonce = data.sublist(0, 12);
     final mac = data.sublist(data.length - 16);
 

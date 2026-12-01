@@ -16,17 +16,23 @@ class SettingsSectionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(
+    return Padding(
+      padding: const EdgeInsets.only(
         bottom: SettingsScreenStyles.cardSeparatorHeight,
       ),
-      padding: SettingsScreenStyles.sectionPadding,
-      decoration: BoxDecoration(
+      child: Material(
         color: AppTheme.paper,
-        borderRadius: BorderRadius.circular(SettingsScreenStyles.sectionRadius),
-        border: Border.all(color: AppTheme.stroke),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(
+            SettingsScreenStyles.sectionRadius,
+          ),
+          side: BorderSide(color: AppTheme.stroke),
+        ),
+        child: Padding(
+          padding: SettingsScreenStyles.sectionPadding,
+          child: child,
+        ),
       ),
-      child: child,
     );
   }
 }

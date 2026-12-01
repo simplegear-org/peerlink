@@ -60,6 +60,19 @@ class NodeFacade
        _calls = NodeFacadeCallsDelegate(node: node, calls: calls),
        _events = NodeFacadeEventsDelegate(events);
 
+  @override
+  Future<List<Map<String, dynamic>>> issueRelayGroupAdminDelegations({
+    required String groupId,
+    required String ownerPeerId,
+    required List<String> adminPeerIds,
+    required int delegationVersion,
+  }) => _messaging.issueRelayGroupAdminDelegations(
+    groupId: groupId,
+    ownerPeerId: ownerPeerId,
+    adminPeerIds: adminPeerIds,
+    delegationVersion: delegationVersion,
+  );
+
   String get peerId => _identity.peerId;
   String get accountId => _identity.accountId;
   String get activeAccountId => _identity.activeAccountId;
@@ -214,11 +227,23 @@ class NodeFacade
     required String groupId,
     required String ownerPeerId,
     required List<String> memberPeerIds,
+    int? delegationVersion,
+    List<String> adminPeerIds = const <String>[],
+    String? memberAction,
+    List<String> changedPeerIds = const <String>[],
+    Map<String, dynamic>? adminDelegation,
+    bool requireConfirmation = false,
   }) {
     return _messaging.updateRelayGroupMembers(
       groupId: groupId,
       ownerPeerId: ownerPeerId,
       memberPeerIds: memberPeerIds,
+      delegationVersion: delegationVersion,
+      adminPeerIds: adminPeerIds,
+      memberAction: memberAction,
+      changedPeerIds: changedPeerIds,
+      adminDelegation: adminDelegation,
+      requireConfirmation: requireConfirmation,
     );
   }
 
@@ -492,6 +517,7 @@ class NodeFacade
     String? relayScopeKind,
     String? relayBlobId,
     String? relayMessageId,
+    int? keyVersion,
   }) {
     return _network.sendGroupPushEvent(
       groupId: groupId,
@@ -499,6 +525,7 @@ class NodeFacade
       recipientUserIds: recipientUserIds,
       relayServers: relayServers,
       notificationType: notificationType,
+      keyVersion: keyVersion,
       relayServerId: relayServerId,
       relayScopeKind: relayScopeKind,
       relayBlobId: relayBlobId,
@@ -533,6 +560,14 @@ class NodeFacade
   Future<int> pollRelay({List<String>? relayServers}) {
     return _network.pollRelay(relayServers: relayServers);
   }
+
+  void setRunnerForeground(bool foreground) =>
+      _node.setRunnerForeground(foreground);
+
+  Future<int> pollRelayForWake({
+    List<String>? relayServers,
+    required DateTime deadline,
+  }) => _node.pollRelayForWake(relayServers: relayServers, deadline: deadline);
 
   CallState get callState => _calls.callState;
   Stream<CallState> get callStateStream => _calls.callStateStream;

@@ -166,7 +166,8 @@ class CallVideoTransceiverController {
         }
       }
 
-      if (identical(sendTransceiver, receiveTransceiver)) {
+      if (sendTransceiver != null &&
+          identical(sendTransceiver, receiveTransceiver)) {
         receiveTransceiver = orderedVideoTransceivers.firstWhere(
           (candidate) => !identical(candidate, sendTransceiver),
           orElse: () => receiveTransceiver!,

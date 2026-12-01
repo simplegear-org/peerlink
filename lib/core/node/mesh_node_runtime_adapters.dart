@@ -9,6 +9,7 @@ import '../push/push_api_client.dart';
 import '../push/push_event_factory.dart';
 import '../push/push_event_service.dart';
 import '../push/push_runtime_metadata_builder.dart';
+import '../push/push_delivery_check_service.dart';
 import '../relay/relay_server_status.dart';
 import '../runtime/moderation_api_client.dart';
 import '../runtime/moderation_delivery_service.dart';
@@ -53,7 +54,7 @@ class MeshNodeRuntimeAdapterContext {
   final IdentityService identity;
   final CallService calls;
   final StorageService storage;
-  final SecureStorageBox settingsBox;
+  final ApplicationStateBox settingsBox;
   final PushApiClient pushApiClient;
   final TurnAllocator turnAllocator;
   final List<Uri> Function() resolvePushBaseUris;
@@ -152,6 +153,11 @@ class DefaultMeshNodeRuntimeAdapterFactory
       pushEventFactory: pushEventFactory,
       pushEventService: pushEventService,
       pushRuntimeMetadataBuilder: pushRuntimeMetadataBuilder,
+      deliveryCheck: PushDeliveryCheckService(
+        identity: context.identity,
+        storage: context.storage,
+        api: context.pushApiClient,
+      ),
       platformName: context.platformName,
       callerDisplayName: () => _localProfileDisplayName(context.settingsBox),
       log: context.log,
@@ -184,7 +190,7 @@ class DefaultMeshNodeRuntimeAdapterFactory
   }
 }
 
-String? _localProfileDisplayName(SecureStorageBox settings) {
+String? _localProfileDisplayName(ApplicationStateBox settings) {
   final profile = settings.get('peerlink.profile.v1');
   final name = profile is Map
       ? profile['displayName']?.toString().trim()

@@ -45,7 +45,7 @@ class PushAccessPolicySyncService {
     DateTime Function()? now,
   }) : now = now ?? DateTime.now;
 
-  SecureStorageBox get _settings => storage.getSettings();
+  ApplicationStateBox get _settings => storage.getSettings();
 
   Future<void> syncNow({required String reason, bool force = false}) async {
     while (true) {
@@ -180,6 +180,13 @@ class PushAccessPolicySyncService {
       final serverVersion = result.policyVersion;
       if (serverVersion == null || serverVersion < version) {
         throw StateError('access policy stale response has invalid version');
+      }
+      if (result.snapshotHash == snapshot.hash) {
+        _log(
+          'stale uri=$baseUri serverVersion=$serverVersion '
+          'snapshot=unchanged',
+        );
+        return serverVersion;
       }
       version = serverVersion + 1;
       _log(

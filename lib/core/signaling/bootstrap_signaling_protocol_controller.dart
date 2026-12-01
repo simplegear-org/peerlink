@@ -126,7 +126,7 @@ class BootstrapSignalingProtocolController {
       return;
     }
 
-    log('recv:raw ${raw.runtimeType} payload=$text');
+    log('recv:frame length=${text.length}');
 
     Map<String, dynamic> frame;
     try {
@@ -137,8 +137,13 @@ class BootstrapSignalingProtocolController {
       }
       frame = decoded;
     } catch (error, stackTrace) {
-      log('recv:decode error=$error');
-      state.messagesController.addError(error, stackTrace);
+      log('recv:decode failed');
+      // FormatException includes the source frame in toString(). Stream
+      // consumers may log it, so redact at the decoding boundary as well.
+      state.messagesController.addError(
+        const FormatException('Invalid bootstrap frame'),
+        stackTrace,
+      );
       return;
     }
 
@@ -177,7 +182,7 @@ class BootstrapSignalingProtocolController {
                   ? Map<String, dynamic>.from(dataRaw)
                   : <String, dynamic>{});
 
-        log('recv:signal type=$signalType from=$from to=$to');
+        log('recv:signal');
 
         if (from.isNotEmpty) {
           state.peerBackoff.remove(from);
@@ -221,7 +226,7 @@ class BootstrapSignalingProtocolController {
         state.peersController.add(
           state.presenceSnapshotPeers.toList(growable: false),
         );
-        log('recv:presence_update peer=$peerId status=$status');
+        log('recv:presence_update online=${status == 'online'}');
         return;
 
       case 'pong':
@@ -251,7 +256,7 @@ class BootstrapSignalingProtocolController {
         return;
 
       default:
-        log('recv:ignored type=$type');
+        log('recv:ignored frame');
         return;
     }
   }

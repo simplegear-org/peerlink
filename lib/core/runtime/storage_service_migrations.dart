@@ -7,7 +7,9 @@
 import 'dart:convert';
 
 import 'contact_name_resolver.dart';
-import 'secure_storage_wrapper.dart';
+import 'application_persistence.dart';
+import 'app_file_logger.dart';
+import 'structured_diagnostic.dart';
 
 class StorageServiceMigrations {
   const StorageServiceMigrations({
@@ -25,6 +27,10 @@ class StorageServiceMigrations {
     required this.groupKeyVersionStoragePrefix,
     required this.groupMetaStateKey,
     required this.boxKeyFor,
+    required this.readBox,
+    required this.readLegacyBox,
+    required this.deleteBox,
+    required this.deleteLegacyBox,
     required this.persistBox,
     required this.getChatSummary,
     required this.loadAllChatSummaries,
@@ -32,6 +38,7 @@ class StorageServiceMigrations {
     required this.loadConversationHeads,
     required this.readChatMessages,
     required this.writeChatMessages,
+    this.migrateGroupKeys = true,
   });
 
   final Map<String, Map<String, dynamic>> boxes;
@@ -46,8 +53,13 @@ class StorageServiceMigrations {
   final String legacyGroupKeyVersionsSettingsKey;
   final String groupKeyStoragePrefix;
   final String groupKeyVersionStoragePrefix;
+  final bool migrateGroupKeys;
   final String groupMetaStateKey;
   final String Function(String boxName) boxKeyFor;
+  final Future<String?> Function(String key) readBox;
+  final Future<String?> Function(String key) readLegacyBox;
+  final Future<void> Function(String key) deleteBox;
+  final Future<void> Function(String key) deleteLegacyBox;
   final Future<void> Function(String boxName) persistBox;
   final Future<Map<String, dynamic>?> Function(String peerId) getChatSummary;
   final Future<List<Map<String, dynamic>>> Function() loadAllChatSummaries;
@@ -62,11 +74,13 @@ class StorageServiceMigrations {
   )
   writeChatMessages;
 
-  Future<void> loadFromSecureStorage() async {
+  /// Loads application boxes and the injected platform group-secret box.
+  /// Persistence failures propagate; headless does not import legacy sources.
+  Future<void> loadFromFileStorage() async {
     final boxNames = List<String>.from(boxes.keys);
     for (final boxName in boxNames) {
       try {
-        final raw = await SecureStorageWrapper.read(boxKeyFor(boxName));
+        final raw = await readBox(boxKeyFor(boxName));
         if (raw == null || raw.isEmpty) {
           continue;
         }
@@ -76,41 +90,77 @@ class StorageServiceMigrations {
           boxes[boxName] = Map<String, dynamic>.from(decoded);
         }
       } catch (_) {
-        // Diagnostics disabled.
+        rethrow;
       }
     }
   }
 
-  Future<void> migrateLegacyChatsToSqlite() async {
-    try {
-      final raw = await SecureStorageWrapper.read(legacyChatsStorageKey);
-      if (raw == null || raw.isEmpty) {
-        return;
-      }
-
+  /// Foreground-only migration of mutable legacy boxes. The secure source is
+  /// removed only after a canonical commit and semantic read-back validation.
+  Future<void> importLegacyBoxes() async {
+    for (final boxName in List<String>.from(boxes.keys)) {
+      final key = boxKeyFor(boxName);
+      if (await readBox(key) != null) continue;
+      final raw = await readLegacyBox(key);
+      if (raw == null || raw.isEmpty) continue;
       final decoded = jsonDecode(raw);
-      if (decoded is! Map<String, dynamic>) {
-        return;
-      }
-      if (decoded.isEmpty) {
-        await SecureStorageWrapper.delete(legacyChatsStorageKey);
-        return;
-      }
+      if (decoded is! Map<String, dynamic>) continue;
 
-      var groupMetaChanged = false;
-      final migratedPeerIds = <String>[];
-      for (final entry in decoded.entries) {
+      boxes[boxName] = Map<String, dynamic>.from(decoded);
+      await persistBox(boxName);
+      final committed = await readBox(key);
+      if (committed == null ||
+          !CanonicalApplicationState.sameState(
+            jsonDecode(committed),
+            decoded,
+          )) {
+        throw StateError('Legacy box validation failed for $boxName');
+      }
+      await deleteLegacyBox(key);
+    }
+  }
+
+  Future<void> migrateLegacyChatsToSqlite() async {
+    final raw =
+        await readBox(legacyChatsStorageKey) ??
+        await readLegacyBox(legacyChatsStorageKey);
+    if (raw == null || raw.isEmpty) {
+      return;
+    }
+
+    Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } on FormatException {
+      // Classified below; raw input is never included in diagnostics.
+    }
+    if (decoded is! Map<String, dynamic>) {
+      _recordSkippedLegacyContent();
+      await deleteBox(legacyChatsStorageKey);
+      await deleteLegacyBox(legacyChatsStorageKey);
+      return;
+    }
+    if (decoded.isEmpty) {
+      await deleteBox(legacyChatsStorageKey);
+      await deleteLegacyBox(legacyChatsStorageKey);
+      return;
+    }
+
+    var groupMetaChanged = false;
+    for (final entry in decoded.entries) {
+      try {
         final value = entry.value;
         if (value is! Map) {
-          return;
+          _recordSkippedLegacyContent();
+          continue;
         }
 
         final legacyChat = Map<String, dynamic>.from(value);
         final peerId = legacyChat['peerId'] as String? ?? entry.key;
         if (peerId.trim().isEmpty) {
-          return;
+          _recordSkippedLegacyContent();
+          continue;
         }
-        migratedPeerIds.add(peerId);
         groupMetaChanged =
             _preserveLegacyGroupMeta(peerId, legacyChat) || groupMetaChanged;
         await _migrateLegacyChatMessages(peerId, legacyChat);
@@ -120,21 +170,34 @@ class StorageServiceMigrations {
         }
 
         await saveChatSummaryMap(peerId, legacyChat);
-      }
-
-      if (groupMetaChanged) {
-        await persistBox(groupMetaBoxName);
-      }
-
-      for (final peerId in migratedPeerIds) {
         if (await getChatSummary(peerId) == null) {
-          return;
+          throw StateError('Legacy chat commit validation failed');
         }
+      } on FormatException {
+        _recordSkippedLegacyContent();
+      } on TypeError {
+        _recordSkippedLegacyContent();
       }
-      await SecureStorageWrapper.delete(legacyChatsStorageKey);
-    } catch (_) {
-      // Diagnostics disabled.
     }
+
+    if (groupMetaChanged) {
+      await persistBox(groupMetaBoxName);
+    }
+
+    await deleteBox(legacyChatsStorageKey);
+    await deleteLegacyBox(legacyChatsStorageKey);
+  }
+
+  void _recordSkippedLegacyContent() {
+    AppFileLogger.context.event(
+      DiagnosticEventCode.migrationRecovery,
+      DiagnosticComponent.storage,
+      DiagnosticStage.recovery,
+      DiagnosticResult.success,
+      reason: DiagnosticReason.migrationRecordSkipped,
+      checkpoint: DiagnosticCheckpoint.storageMaintenance,
+      count: 1,
+    );
   }
 
   bool _preserveLegacyGroupMeta(
@@ -284,6 +347,13 @@ class StorageServiceMigrations {
       settingsChanged = true;
     }
 
+    // Production sources must be validated together before dropping any pair.
+    if (!migrateGroupKeys) {
+      if (groupMetaChanged) await persistBox(groupMetaBoxName);
+      if (settingsChanged) await persistBox(settingsBoxName);
+      return;
+    }
+
     final legacyGroupKeys = settings[legacyGroupKeysSettingsKey];
     if (legacyGroupKeys is Map &&
         groupKeys[legacyGroupKeysSettingsKey] == null) {
@@ -348,13 +418,21 @@ class StorageServiceMigrations {
 
     final legacyMessages = <Map<String, dynamic>>[];
     for (final rawMessage in rawMessages) {
-      if (rawMessage is Map<String, dynamic>) {
-        legacyMessages.add(
-          _normalizeLegacyChatMessage(
-            peerId,
-            Map<String, dynamic>.from(rawMessage),
-          ),
-        );
+      try {
+        if (rawMessage is Map<String, dynamic>) {
+          legacyMessages.add(
+            _normalizeLegacyChatMessage(
+              peerId,
+              Map<String, dynamic>.from(rawMessage),
+            ),
+          );
+        } else {
+          _recordSkippedLegacyContent();
+        }
+      } on TypeError {
+        _recordSkippedLegacyContent();
+      } on FormatException {
+        _recordSkippedLegacyContent();
       }
     }
     if (legacyMessages.isEmpty) {
@@ -409,6 +487,11 @@ class StorageServiceMigrations {
     String peerId,
     Map<String, dynamic> message,
   ) {
+    if (message['id'] is! String ||
+        (message['id'] as String).isEmpty ||
+        (message['timestamp'] != null && message['timestamp'] is! String)) {
+      throw const FormatException('Invalid legacy message fields');
+    }
     message['peerId'] =
         (message['peerId'] as String?)?.trim().isNotEmpty == true
         ? message['peerId']

@@ -4,14 +4,12 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+import 'package:peerlink/core/runtime/server_endpoint_normalizer.dart';
 import 'dart:convert';
 
 import '../turn/turn_server_config.dart';
-import 'bootstrap_servers_service.dart';
 import 'push_servers_service.dart';
-import 'relay_servers_service.dart';
 import 'server_update.dart';
-import 'turn_servers_service.dart';
 
 class ServerUpdateParser {
   const ServerUpdateParser();
@@ -79,7 +77,8 @@ class ServerUpdateParser {
   List<String> _parseBootstrap(Map<String, dynamic>? payload) {
     return (payload?['bootstrap'] as List? ?? const <dynamic>[])
         .map(
-          (item) => BootstrapServersService.normalizeEndpoint(item.toString()),
+          (item) =>
+              ServerEndpointNormalizer.normalizeBootstrap(item.toString()),
         )
         .where((item) => item.isNotEmpty)
         .toSet()
@@ -88,7 +87,7 @@ class ServerUpdateParser {
 
   List<String> _parseRelay(Map<String, dynamic>? payload) {
     return (payload?['relay'] as List? ?? const <dynamic>[])
-        .map((item) => RelayServersService.normalizeEndpoint(item.toString()))
+        .map((item) => ServerEndpointNormalizer.normalizeRelay(item.toString()))
         .where((item) => item.isNotEmpty)
         .toSet()
         .toList(growable: false);
@@ -117,7 +116,7 @@ class ServerUpdateParser {
   }
 
   TurnServerConfig? _normalizeTurnConfig(TurnServerConfig item) {
-    final normalizedUrl = TurnServersService.normalizeTurnsEndpoint(item.url);
+    final normalizedUrl = ServerEndpointNormalizer.normalizeTurn(item.url);
     if (normalizedUrl == null || normalizedUrl.isEmpty) {
       return null;
     }

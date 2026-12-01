@@ -4,9 +4,9 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+import '../widgets/local_media_scope.dart';
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show FrameTiming;
 import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 
 import 'package:flutter/material.dart';
@@ -17,6 +17,7 @@ import '../../features/profile/application/peer_profile_read_model.dart';
 import '../localization/app_strings.dart';
 import 'package:peerlink/features/chat/domain/chat.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
+import 'package:peerlink/features/chat/application/chat_message_feed_read_model.dart';
 import '../state/chat_controller.dart';
 import 'package:peerlink/features/chat/application/chat_controller_models.dart';
 import '../state/chat_forward_service.dart';
@@ -36,6 +37,7 @@ import 'chat_report_actions.dart';
 import 'chat_screen_scroll_coordinator.dart';
 import 'package:peerlink/ui/screens/chat_screen_view.dart';
 import 'package:peerlink/features/notifications/application/notification_mute_preferences.dart';
+import 'package:peerlink/ui/performance/ui_performance_telemetry.dart';
 
 class ChatScreen extends StatefulWidget {
   final Chat chat;
@@ -44,6 +46,7 @@ class ChatScreen extends StatefulWidget {
   final AvatarService avatarService;
   final PeerProfileReadApi peerProfile;
   final NotificationMutePreferences? notificationMutes;
+  final UiPerformanceTelemetry? performanceTelemetry;
 
   const ChatScreen({
     super.key,
@@ -53,6 +56,7 @@ class ChatScreen extends StatefulWidget {
     required this.avatarService,
     required this.peerProfile,
     this.notificationMutes,
+    this.performanceTelemetry,
   });
 
   @override
@@ -77,21 +81,24 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   late final ChatScreenScrollCoordinator _scrollCoordinator;
   late final ChatScreenLifecycle _lifecycle;
   late final ChatScreenPresenter _presenter;
+  late final ChatMessageFeedReadModel _messageFeed;
+  final ValueNotifier<int> _chromeRevision = ValueNotifier<int>(0);
+  final ValueNotifier<int> _composerRevision = ValueNotifier<int>(0);
+  final ValueNotifier<int> _messageViewportRevision = ValueNotifier<int>(0);
 
   ChatConnectionStatus _status = ChatConnectionStatus.disconnected;
   String? _connectError;
   double _lastKeyboardInset = 0;
-  DateTime? _lastSlowFrameLogAt;
-  int _slowFrameBurstCount = 0;
-  int _worstSlowFrameTotalMs = 0;
-  int _worstSlowFrameBuildMs = 0;
-  int _worstSlowFrameRasterMs = 0;
+  late final UiPerformanceScreenSession _performance;
+  StreamSubscription<String>? _messagePerformanceSubscription;
+  StreamSubscription<String>? _profileSubscription;
   final GlobalKey _unreadDividerKey = GlobalKey();
   final Map<String, GlobalKey> _messageKeys = <String, GlobalKey>{};
   bool get _isGroupChat => widget.chat.isGroup;
   bool get _isGroupOwner =>
       _isGroupChat && widget.chat.ownerPeerId == widget.controller.localPeerId;
-  bool get _canManageGroupParticipants => _isGroupOwner;
+  bool get _canManageGroupParticipants =>
+      widget.chat.canManageParticipants(widget.controller.localPeerId);
   bool get _isCurrentUserInGroup =>
       !_isGroupChat ||
       widget.chat.memberPeerIds.contains(widget.controller.localPeerId);
@@ -100,7 +107,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addTimingsCallback(_handleFrameTimings);
+    _performance =
+        (widget.performanceTelemetry ?? UiPerformanceTelemetry(enabled: false))
+            .openScreen('chat');
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _performance.markFirstUsefulFrame();
+    });
+    final draft = widget.controller.drafts.read(widget.chat.peerId);
+    textCtrl.text = draft.text;
     textCtrl.addListener(_handleDraftChanged);
     _backSwipeCoordinator = ChatScreenBackSwipeCoordinator(
       dismissKeyboardIfInputEmpty: _dismissKeyboardIfInputEmpty,
@@ -112,7 +126,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       controller: () => widget.controller,
       context: () => context,
       isMounted: () => mounted,
-      refresh: _refreshState,
+      refresh: _refreshMessageViewport,
       messageKeyFor: _messageKeyFor,
       isInitialUnreadAnchor: _isInitialUnreadAnchor,
       showPlaceholder: _showPlaceholder,
@@ -125,14 +139,24 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       chat: () => widget.chat,
       context: () => context,
       isMounted: () => mounted,
-      refresh: _refreshState,
+      refresh: _refreshComposer,
       scrollCoordinator: _scrollCoordinator,
       maxFileSize: _maxFileSize,
       isGroupChat: () => _isGroupChat,
       isCurrentUserInGroup: () => _isCurrentUserInGroup,
       showPlaceholder: _showPlaceholder,
     );
+    _composerCoordinator.replyToMessage = draft.replyTo;
+    _profileSubscription = widget.peerProfile.updatesStream.listen((peerId) {
+      if (mounted &&
+          (peerId == widget.chat.peerId ||
+              widget.chat.memberPeerIds.contains(peerId))) {
+        _refreshMessageViewport();
+        _refreshChrome();
+      }
+    });
     _presenter = ChatScreenPresenter(
+      peerProfile: widget.peerProfile,
       chat: () => widget.chat,
       controller: () => widget.controller,
       presenceService: () => widget.presenceService,
@@ -143,6 +167,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
     _status = widget.controller.connectionStatus(widget.chat.peerId);
     _connectError = widget.controller.connectionError(widget.chat.peerId);
+    _messageFeed = ChatMessageFeedReadModel(
+      chat: widget.chat,
+      messageUpdates: widget.controller.messageUpdatesStream,
+      isMessageVisible: (message) =>
+          widget.controller.isMessageVisible(widget.chat, message),
+    );
     _lifecycle = ChatScreenLifecycle(
       chat: () => widget.chat,
       controller: () => widget.controller,
@@ -150,12 +180,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       avatarService: () => widget.avatarService,
       context: () => context,
       isMounted: () => mounted,
-      refresh: _refreshState,
+      refresh: _refreshChrome,
       onConnectionSnapshotChanged: _updateConnectionSnapshot,
       scrollCoordinator: _scrollCoordinator,
       isGroupChat: () => _isGroupChat,
     );
     _lifecycle.start();
+    _messagePerformanceSubscription = widget.controller.messageUpdatesStream
+        .where((peerId) => peerId == widget.chat.peerId)
+        .listen((_) => _performance.markMessageEvent());
   }
 
   void _handleBackSwipePointerDown(PointerDownEvent event) {
@@ -241,38 +274,50 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final strings = context.strings;
-    final visibleMessages = widget.controller.visibleMessages(widget.chat);
     final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
 
     return Scaffold(
       resizeToAvoidBottomInset: false,
-      appBar: ChatScreenAppBar(
-        chat: widget.chat,
-        avatarService: widget.avatarService,
-        isGroupChat: _isGroupChat,
-        isGroupOwner: _isGroupOwner,
-        canAddChatContact: _presenter.canAddChatContact,
-        isBlocked: widget.controller.isPeerBlocked(widget.chat.peerId),
-        subtitle: _isGroupChat
-            ? strings.groupMembers(widget.chat.memberPeerIds.length)
-            : _presenter.statusLabel(),
-        onProfilePressed: _isGroupChat
-            ? _openGroupInfo
-            : () => _openPeerProfile(widget.chat.peerId),
-        onCallPressed: _isGroupChat
-            ? null
-            : () {
-                unawaited(_startCall());
-              },
-        onAddContactPressed: _showAddContactDialog,
-        onAddParticipantsPressed: _showAddParticipantsSheet,
-        onRemoveParticipantsPressed: _showRemoveParticipantsSheet,
-        onRenameGroupPressed: _showRenameGroupDialog,
-        onSetAvatarPressed: _pickAndSetGroupAvatar,
-        onBlockUserPressed: _confirmBlockUser,
-        onUnblockUserPressed: _unblockUser,
-        onReportUserPressed: _reportUser,
-        onDeleteChatPressed: _confirmDeleteChat,
+      appBar: PreferredSize(
+        preferredSize: const Size.fromHeight(kToolbarHeight),
+        child: ValueListenableBuilder<int>(
+          valueListenable: _chromeRevision,
+          builder: (context, _, _) => ChatScreenAppBar(
+            chat: widget.chat,
+            displayName: widget.chat.isGroup
+                ? widget.chat.name
+                : widget.peerProfile
+                      .readForPeer(widget.chat.peerId)
+                      .preferredDisplayName,
+            avatarService: widget.avatarService,
+            isGroupChat: _isGroupChat,
+            isGroupOwner: _isGroupOwner,
+            canManageParticipants: _canManageGroupParticipants,
+            canAddChatContact: _presenter.canAddChatContact,
+            isBlocked: widget.controller.isPeerBlocked(widget.chat.peerId),
+            subtitle: _isGroupChat
+                ? strings.groupMembers(widget.chat.memberPeerIds.length)
+                : _presenter.statusLabel(),
+            onProfilePressed: _isGroupChat
+                ? _openGroupInfo
+                : () => _openPeerProfile(widget.chat.peerId),
+            onCallPressed: _isGroupChat
+                ? null
+                : () {
+                    unawaited(_startCall());
+                  },
+            onAddContactPressed: _showAddContactDialog,
+            onAddParticipantsPressed: _showAddParticipantsSheet,
+            onAdministratorsPressed: _showAdministratorsSheet,
+            onRemoveParticipantsPressed: _showRemoveParticipantsSheet,
+            onRenameGroupPressed: _showRenameGroupDialog,
+            onSetAvatarPressed: _pickAndSetGroupAvatar,
+            onBlockUserPressed: _confirmBlockUser,
+            onUnblockUserPressed: _unblockUser,
+            onReportUserPressed: _reportUser,
+            onDeleteChatPressed: _confirmDeleteChat,
+          ),
+        ),
       ),
       body: AnimatedPadding(
         duration: const Duration(milliseconds: 220),
@@ -281,75 +326,100 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         child: Column(
           children: [
             Expanded(
-              child: ChatScreenMessageList(
-                theme: Theme.of(context),
-                strings: strings,
-                scrollController: _scrollCoordinator.scrollController,
-                visibleMessages: visibleMessages,
-                showReplyPreviewFor: (message) => !widget.controller
-                    .isPeerBlocked(message.replyToSenderPeerId ?? ''),
-                initialPositionApplied:
-                    _scrollCoordinator.initialPositionApplied,
-                isLoadingMore: _scrollCoordinator.isLoadingMore,
-                hasMoreMessages: widget.chat.hasMoreMessages,
-                lastLoadedOlderCount: _scrollCoordinator.lastLoadedOlderCount,
-                unreadDividerMessageId:
-                    _scrollCoordinator.unreadDividerMessageId,
-                highlightedMessageId: _scrollCoordinator.highlightedMessageId,
-                unreadDividerKey: _unreadDividerKey,
-                messageKeyFor: _messageKeyFor,
-                onPointerDown: _handleBackSwipePointerDown,
-                onPointerMove: _handleBackSwipePointerMove,
-                onPointerUp: _handleBackSwipePointerUp,
-                onPointerCancel: _handleBackSwipePointerCancel,
-                onScrollNotification: _handleMessageListScrollNotification,
-                onScrollToBottomPressed: () {
-                  unawaited(_scrollCoordinator.handleScrollToBottomPressed());
-                },
-                senderLabelFor: _presenter.senderLabelFor,
-                replySenderLabelFor: _presenter.replySenderLabelForPreview,
-                onReplySwipeFor: (message) =>
-                    () => _setReplyTarget(message),
-                onReplyTapFor: (message) => message.replyToMessageId == null
-                    ? null
-                    : () {
-                        unawaited(
-                          _scrollCoordinator.jumpToMessage(
-                            message.replyToMessageId!,
-                          ),
-                        );
-                      },
-                onTapFor: (message) =>
-                    message.kind == MessageKind.file && !message.isAudio
-                    ? () {
-                        _handleFileTap(message);
-                      }
-                    : null,
-                onLongPressFor: (message) =>
-                    message.isActiveOutgoingTransfer ||
-                        !message.isQueuedOutgoingTransfer
-                    ? () {
-                        _confirmDeleteMessage(message);
-                      }
-                    : null,
-                onQueueCancelFor: (message) => message.isQueuedOutgoingTransfer
-                    ? () {
-                        unawaited(
-                          widget.controller.cancelFileTransfer(
-                            widget.chat.peerId,
-                            message.id,
-                          ),
-                        );
-                      }
-                    : null,
-                showScrollToBottomButton:
-                    _scrollCoordinator.showScrollToBottomButton,
+              child: ValueListenableBuilder<List<String>>(
+                valueListenable: _messageFeed.orderedMessageIds,
+                builder: (context, messageIds, _) =>
+                    ValueListenableBuilder<int>(
+                      valueListenable: _messageViewportRevision,
+                      builder: (context, _, _) => ChatScreenMessageList(
+                        theme: Theme.of(context),
+                        strings: strings,
+                        scrollController: _scrollCoordinator.scrollController,
+                        messageIds: messageIds,
+                        messageForId: _messageFeed.messageForId,
+                        showReplyPreviewFor: (message) => !widget.controller
+                            .isPeerBlocked(message.replyToSenderPeerId ?? ''),
+                        initialPositionApplied:
+                            _scrollCoordinator.initialPositionApplied,
+                        isLoadingMore: _scrollCoordinator.isLoadingMore,
+                        hasMoreMessages: widget.chat.hasMoreMessages,
+                        lastLoadedOlderCount:
+                            _scrollCoordinator.lastLoadedOlderCount,
+                        unreadDividerMessageId:
+                            _scrollCoordinator.unreadDividerMessageId,
+                        highlightedMessageId:
+                            _scrollCoordinator.highlightedMessageId,
+                        unreadDividerKey: _unreadDividerKey,
+                        messageKeyFor: _messageKeyFor,
+                        onListRebuilt: _performance.recordListRebuild,
+                        onMessageRowPainted: () {
+                          _performance.markMessageRowPainted();
+                          _scrollCoordinator.scheduleVisibleReadCheck();
+                        },
+                        onPointerDown: _handleBackSwipePointerDown,
+                        onPointerMove: _handleBackSwipePointerMove,
+                        onPointerUp: _handleBackSwipePointerUp,
+                        onPointerCancel: _handleBackSwipePointerCancel,
+                        onScrollNotification:
+                            _handleMessageListScrollNotification,
+                        onScrollToBottomPressed: () {
+                          unawaited(
+                            _scrollCoordinator.handleScrollToBottomPressed(),
+                          );
+                        },
+                        senderLabelFor: _presenter.senderLabelFor,
+                        replySenderLabelFor:
+                            _presenter.replySenderLabelForPreview,
+                        onReplySwipeFor: (message) =>
+                            () => _setReplyTarget(message),
+                        onReplyTapFor: (message) =>
+                            message.replyToMessageId == null
+                            ? null
+                            : () {
+                                unawaited(
+                                  _scrollCoordinator.jumpToMessage(
+                                    message.replyToMessageId!,
+                                  ),
+                                );
+                              },
+                        onTapFor: (message) =>
+                            message.kind == MessageKind.file && !message.isAudio
+                            ? () {
+                                _handleFileTap(message);
+                              }
+                            : null,
+                        onLongPressFor: (message) =>
+                            message.isActiveOutgoingTransfer ||
+                                !message.isQueuedOutgoingTransfer
+                            ? () {
+                                _confirmDeleteMessage(message);
+                              }
+                            : null,
+                        onQueueCancelFor: (message) =>
+                            message.isQueuedOutgoingTransfer
+                            ? () {
+                                unawaited(
+                                  widget.controller.cancelFileTransfer(
+                                    widget.chat.peerId,
+                                    message.id,
+                                  ),
+                                );
+                              }
+                            : null,
+                        showScrollToBottomButton:
+                            _scrollCoordinator.showScrollToBottomButton,
+                      ),
+                    ),
               ),
             ),
             SafeArea(
               top: false,
               minimum: const EdgeInsets.fromLTRB(20, 8, 20, 16),
-              child: _buildComposer(),
+              child: ValueListenableBuilder<int>(
+                valueListenable: _composerRevision,
+                builder: (context, _, _) =>
+                    RepaintBoundary(child: _buildComposer()),
+              ),
             ),
           ],
         ),
@@ -375,64 +445,33 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
     unawaited(widget.controller.unloadChatMessages(widget.chat.peerId));
     WidgetsBinding.instance.removeObserver(this);
-    WidgetsBinding.instance.removeTimingsCallback(_handleFrameTimings);
+    _messagePerformanceSubscription?.cancel();
+    _profileSubscription?.cancel();
+    _performance.dispose();
+    _messageFeed.dispose();
+    _chromeRevision.dispose();
+    _composerRevision.dispose();
+    _messageViewportRevision.dispose();
     _scrollCoordinator.dispose();
     _lifecycle.dispose();
+    widget.controller.drafts.write(
+      widget.chat.peerId,
+      ChatDraft(
+        text: textCtrl.text,
+        replyTo: _composerCoordinator.replyToMessage,
+      ),
+    );
     textCtrl.removeListener(_handleDraftChanged);
     textCtrl.dispose();
     unawaited(_audioActions.dispose());
-    final imageCache = PaintingBinding.instance.imageCache;
-    developer.log(
-      '[chat_perf] dispose clear-image-cache peer=${widget.chat.peerId} '
-      'current=${imageCache.currentSize} '
-      'live=${imageCache.liveImageCount} '
-      'bytes=${imageCache.currentSizeBytes}',
-      name: 'chat',
-      level: 900,
-    );
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
     super.dispose();
   }
 
-  void _handleFrameTimings(List<FrameTiming> timings) {
-    for (final timing in timings) {
-      final totalMs = timing.totalSpan.inMilliseconds;
-      final buildMs = timing.buildDuration.inMilliseconds;
-      final rasterMs = timing.rasterDuration.inMilliseconds;
-      if (totalMs < 24 && buildMs < 16 && rasterMs < 16) {
-        continue;
-      }
-      _slowFrameBurstCount += 1;
-      if (totalMs > _worstSlowFrameTotalMs) {
-        _worstSlowFrameTotalMs = totalMs;
-        _worstSlowFrameBuildMs = buildMs;
-        _worstSlowFrameRasterMs = rasterMs;
-      }
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _scrollCoordinator.scheduleVisibleReadCheck();
     }
-    if (_slowFrameBurstCount == 0) {
-      return;
-    }
-    final now = DateTime.now();
-    final previous = _lastSlowFrameLogAt;
-    if (previous != null && now.difference(previous).inSeconds < 2) {
-      return;
-    }
-    _lastSlowFrameLogAt = now;
-    developer.log(
-      '[chat_perf] slow-frame peer=${widget.chat.peerId} '
-      'count=$_slowFrameBurstCount '
-      'worstTotalMs=$_worstSlowFrameTotalMs '
-      'worstBuildMs=$_worstSlowFrameBuildMs '
-      'worstRasterMs=$_worstSlowFrameRasterMs '
-      'messages=${widget.chat.messages.length}',
-      name: 'chat',
-      level: 900,
-    );
-    _slowFrameBurstCount = 0;
-    _worstSlowFrameTotalMs = 0;
-    _worstSlowFrameBuildMs = 0;
-    _worstSlowFrameRasterMs = 0;
   }
 
   @override
@@ -468,6 +507,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     setState(() {});
   }
 
+  void _refreshChrome() => _chromeRevision.value++;
+
+  void _refreshComposer() => _composerRevision.value++;
+
+  void _refreshMessageViewport() => _messageViewportRevision.value++;
+
   void _updateConnectionSnapshot(
     ChatConnectionStatus status,
     String? connectError,
@@ -475,10 +520,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (!mounted) {
       return;
     }
-    setState(() {
-      _status = status;
-      _connectError = connectError;
-    });
+    _status = status;
+    _connectError = connectError;
+    _refreshChrome();
   }
 
   Future<void> _confirmDeleteMessage(Message message) async {
@@ -531,6 +575,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final target = await _screenActions.showForwardTargetSheet(
       context: context,
       targets: targets,
+      displayNameFor: (peerId) =>
+          widget.peerProfile.readForPeer(peerId).preferredDisplayName,
     );
     if (target == null) {
       return;
@@ -602,9 +648,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Future<String?> _ensureForwardSourceMedia(Message message) async {
+    final access = LocalMediaScope.maybeOf(context);
     final path = message.localFilePath?.trim();
     if (path != null && path.isNotEmpty && await File(path).exists()) {
-      return path;
+      return access == null ? path : await access.openMedia(path);
     }
     final transferId = message.transferId ?? '';
     if (transferId.startsWith('grpblob:')) {
@@ -657,6 +704,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           localPeerId: widget.controller.localPeerId,
           onAddParticipantsPressed: _showAddParticipantsSheet,
           onRemoveParticipantPressed: _removeGroupParticipant,
+          readKeyDelivery: () =>
+              widget.controller.groupKeyDeliveryProgress(widget.chat.peerId),
+          groupUpdates: widget.controller.messageUpdatesStream,
+          onRotateKey: () =>
+              widget.controller.manuallyRotateGroupKey(widget.chat.peerId),
         ),
       ),
     );
@@ -672,6 +724,103 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       chat: widget.chat,
     );
     _refreshState();
+  }
+
+  Future<void> _showAdministratorsSheet() async {
+    if (!_isGroupChat || !_isGroupOwner) return;
+    final selected = widget.chat.adminPeerIds.toSet();
+    final memberIds =
+        widget.chat.memberPeerIds
+            .where((peerId) => peerId != widget.chat.ownerPeerId?.trim())
+            .toSet()
+            .toList(growable: false)
+          ..sort((left, right) {
+            final leftAdmin = selected.contains(left);
+            final rightAdmin = selected.contains(right);
+            if (leftAdmin != rightAdmin) return leftAdmin ? -1 : 1;
+            return widget.peerProfile
+                .readForPeer(left)
+                .preferredDisplayName
+                .compareTo(
+                  widget.peerProfile.readForPeer(right).preferredDisplayName,
+                );
+          });
+    final result = await showModalBottomSheet<List<String>>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheetState) {
+          final sortedMemberIds = memberIds.toList(growable: false)
+            ..sort((left, right) {
+              final leftAdmin = selected.contains(left);
+              final rightAdmin = selected.contains(right);
+              if (leftAdmin != rightAdmin) return leftAdmin ? -1 : 1;
+              return widget.peerProfile
+                  .readForPeer(left)
+                  .preferredDisplayName
+                  .compareTo(
+                    widget.peerProfile.readForPeer(right).preferredDisplayName,
+                  );
+            });
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    context.strings.administrators,
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
+                  const SizedBox(height: 8),
+                  Flexible(
+                    child: ListView.builder(
+                      itemCount: sortedMemberIds.length,
+                      itemBuilder: (context, index) {
+                        final peerId = sortedMemberIds[index];
+                        return CheckboxListTile(
+                          key: ValueKey<String>('group-admin-$peerId'),
+                          value: selected.contains(peerId),
+                          title: Text(
+                            widget.peerProfile
+                                .readForPeer(peerId)
+                                .preferredDisplayName,
+                          ),
+                          onChanged: (value) => setSheetState(() {
+                            if (value == true) {
+                              selected.add(peerId);
+                            } else {
+                              selected.remove(peerId);
+                            }
+                          }),
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: () => Navigator.pop(
+                        context,
+                        selected.toList(growable: false),
+                      ),
+                      child: Text(context.strings.save),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (result == null) return;
+    await widget.controller.setGroupAdministrators(
+      groupId: widget.chat.peerId,
+      administratorPeerIds: result,
+    );
+    if (mounted) _refreshState();
   }
 
   Future<void> _removeGroupParticipant(String peerId) async {
@@ -704,7 +853,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _showRemoveParticipantsSheet() async {
-    if (!_isGroupChat || !_isGroupOwner) {
+    if (!_isGroupChat || !_canManageGroupParticipants) {
       return;
     }
     await _screenActions.showRemoveParticipantsSheet(
@@ -754,11 +903,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       controller: widget.controller,
       chat: widget.chat,
     );
+    _messageFeed.refreshVisibility();
     _refreshState();
   }
 
   Future<void> _unblockUser() async {
     await widget.controller.unblockPeer(widget.chat.peerId);
+    _messageFeed.refreshVisibility();
     _refreshState();
   }
 

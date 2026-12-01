@@ -6,6 +6,7 @@
 
 import 'dart:async';
 import 'dart:typed_data';
+import '../../media/application/local_media_access.dart';
 
 import 'package:peerlink/core/messaging/reliable_messaging_service.dart';
 import 'package:peerlink/features/chat/application/chat_runtime_api.dart';
@@ -15,6 +16,8 @@ import 'package:peerlink/core/relay/relay_transfer_status.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import 'package:peerlink/features/chat/application/chat_controller_models.dart';
 import 'package:peerlink/features/chat/application/chat_media_file_reader.dart';
+import '../../../core/runtime/app_file_logger.dart';
+import '../../../core/runtime/structured_diagnostic.dart';
 
 typedef ChatMediaProgressUpdater =
     Future<void> Function(
@@ -62,6 +65,9 @@ class ChatMediaLocalSaveResult {
 
 class ChatMediaOutboundService {
   ChatMediaOutboundService({
+    this.openMedia,
+    this.acquireMedia,
+    this.readMediaBytes,
     required ChatRuntimeApi facade,
     required RelayMediaTransferService relayMediaTransfer,
   }) : _facade = facade,
@@ -69,6 +75,10 @@ class ChatMediaOutboundService {
 
   final ChatRuntimeApi _facade;
   final RelayMediaTransferService _relayMediaTransfer;
+
+  final Future<String?> Function(String? path)? openMedia;
+  final Future<LocalMediaLease?> Function(String? path)? acquireMedia;
+  final Future<Uint8List> Function(String path, int maxBytes)? readMediaBytes;
 
   Future<ChatMediaOutboundUploadResult> prepareAndUpload({
     required String chatPeerId,
@@ -84,102 +94,188 @@ class ChatMediaOutboundService {
     required void Function(String message) logQueue,
     required bool Function() isCancelled,
     Future<Uint8List> Function(Uint8List plainBytes)? transformPayload,
-  }) async {
-    logQueue(
-      'upload prepare peer=$chatPeerId messageId=$messageId file=$fileName '
-      'size=$fileSizeBytes path=${filePath?.isNotEmpty == true} '
-      'bytes=${fileBytes?.length ?? 0} media=${_relayMediaTransfer.runtimeType}',
-    );
-    await updateFileProgress(
-      chatPeerId,
-      messageId,
-      sentBytes: 0,
-      totalBytes: fileSizeBytes,
-      statusText: RelayTransferStatus.outgoingPreparing,
-    );
-
-    Uint8List? originalBytes = fileBytes;
-    if (originalBytes == null && filePath != null && filePath.isNotEmpty) {
-      originalBytes = await readMediaFileBytes(filePath);
-    }
-    if (originalBytes == null) {
-      throw StateError('Не удалось прочитать файл');
-    }
-    if (isCancelled()) {
-      throw const FileTransferCancelledException();
-    }
-
-    final payloadBytes = transformPayload == null
-        ? originalBytes
-        : await transformPayload(originalBytes);
-    if (isCancelled()) {
-      throw const FileTransferCancelledException();
-    }
-    await updateFileProgress(
-      chatPeerId,
-      messageId,
-      sentBytes: 0,
-      totalBytes: fileSizeBytes,
-      statusText: RelayTransferStatus.outgoingUploadingRelay,
-    );
-    logQueue(
-      'upload blob start peer=$chatPeerId messageId=$messageId bytes=${payloadBytes.length}',
-    );
-
-    void progress({
-      required int sentBytes,
-      required int totalBytes,
-      required String status,
-    }) {
-      unawaited(
-        updateFileProgress(
-          chatPeerId,
-          messageId,
-          sentBytes: sentBytes,
-          totalBytes: totalBytes,
-          statusText: status,
-        ),
+  }) => AppFileLogger.context.trace(
+    DiagnosticEventCode.mediaPrepare,
+    DiagnosticComponent.media,
+    DiagnosticStage.operation,
+    () async {
+      final diagnostic = AppFileLogger.context;
+      final sizeRange = fileSizeBytes < 1024 * 1024
+          ? DiagnosticSizeRange.under1MiB
+          : fileSizeBytes < 16 * 1024 * 1024
+          ? DiagnosticSizeRange.under16MiB
+          : fileSizeBytes < 64 * 1024 * 1024
+          ? DiagnosticSizeRange.under64MiB
+          : DiagnosticSizeRange.atLeast64MiB;
+      final attachment = mimeType?.startsWith('video/') == true
+          ? DiagnosticAttachment.video
+          : mimeType?.startsWith('image/') == true
+          ? DiagnosticAttachment.image
+          : mimeType?.startsWith('audio/') == true
+          ? DiagnosticAttachment.audio
+          : DiagnosticAttachment.file;
+      logQueue(
+        'upload prepare '
+        'size=$fileSizeBytes path=${filePath?.isNotEmpty == true} '
+        'bytes=${fileBytes?.length ?? 0} media=${_relayMediaTransfer.runtimeType}',
       );
-    }
+      await updateFileProgress(
+        chatPeerId,
+        messageId,
+        sentBytes: 0,
+        totalBytes: fileSizeBytes,
+        statusText: RelayTransferStatus.outgoingPreparing,
+      );
 
-    RelayBlobStoreReceipt uploadReceipt;
-    try {
-      uploadReceipt = await _facade.uploadBlobWithReceipt(
-        scopeKind: scopeKind,
-        targetId: targetId,
-        fileName: fileName,
-        mimeType: mimeType,
-        bytes: payloadBytes,
-        blobId: 'blob:$messageId',
-        onProgress: progress,
+      final timing = Stopwatch()..start();
+      final originalBytes = await diagnostic.trace<Uint8List>(
+        DiagnosticEventCode.mediaImport,
+        DiagnosticComponent.media,
+        DiagnosticStage.read,
+        () async {
+          Uint8List? originalBytes = fileBytes;
+          if (originalBytes == null &&
+              filePath != null &&
+              filePath.isNotEmpty &&
+              readMediaBytes != null) {
+            originalBytes = await readMediaBytes!(filePath, fileSizeBytes);
+          } else if (originalBytes == null &&
+              filePath != null &&
+              filePath.isNotEmpty) {
+            final lease = await acquireMedia?.call(filePath);
+            try {
+              final readable = acquireMedia != null
+                  ? lease?.path
+                  : openMedia == null
+                  ? filePath
+                  : await openMedia!(filePath);
+              if (readable == null) {
+                throw StateError('Outbound media source unavailable');
+              }
+              originalBytes = await readMediaFileBytes(readable);
+            } finally {
+              await lease?.release();
+            }
+          }
+          if (originalBytes == null) {
+            throw StateError('Не удалось прочитать файл');
+          }
+          return originalBytes;
+        },
+        sizeRange: sizeRange,
+        attachment: attachment,
       );
-    } on UnsupportedError {
-      final legacyBlobId = await _facade.uploadBlob(
-        scopeKind: scopeKind,
-        targetId: targetId,
-        fileName: fileName,
-        mimeType: mimeType,
-        bytes: payloadBytes,
-        blobId: 'blob:$messageId',
-        onProgress: progress,
+      AppFileLogger.log(
+        '[media] timing stage=outbound_read elapsed_ms=${timing.elapsedMilliseconds}',
+        diagnostic: true,
       );
-      uploadReceipt = RelayBlobStoreReceipt(
-        blobId: legacyBlobId,
-        relayServers: const <String>[],
+      timing.reset();
+      if (isCancelled()) {
+        throw const FileTransferCancelledException();
+      }
+
+      final payloadBytes = transformPayload == null
+          ? originalBytes
+          : await diagnostic.trace(
+              DiagnosticEventCode.mediaEncrypt,
+              DiagnosticComponent.media,
+              DiagnosticStage.encrypt,
+              () => transformPayload(originalBytes),
+              classify: (_) => DiagnosticReason.encryptionFailed,
+            );
+      AppFileLogger.log(
+        '[media] timing stage=outbound_encrypt elapsed_ms=${timing.elapsedMilliseconds}',
+        diagnostic: true,
       );
-    }
-    if (isCancelled()) {
-      throw const FileTransferCancelledException();
-    }
-    logQueue(
-      'upload blob done peer=$chatPeerId messageId=$messageId blobId=${uploadReceipt.blobId}',
-    );
-    return ChatMediaOutboundUploadResult(
-      blobId: uploadReceipt.blobId,
-      relayServers: uploadReceipt.relayServers,
-      originalBytes: originalBytes,
-    );
-  }
+      timing.reset();
+      if (isCancelled()) {
+        throw const FileTransferCancelledException();
+      }
+      await updateFileProgress(
+        chatPeerId,
+        messageId,
+        sentBytes: 0,
+        totalBytes: fileSizeBytes,
+        statusText: RelayTransferStatus.outgoingUploadingRelay,
+      );
+      logQueue(
+        'upload blob start peer=$chatPeerId messageId=$messageId bytes=${payloadBytes.length}',
+      );
+
+      void progress({
+        required int sentBytes,
+        required int totalBytes,
+        required String status,
+      }) {
+        unawaited(
+          updateFileProgress(
+            chatPeerId,
+            messageId,
+            sentBytes: sentBytes,
+            totalBytes: totalBytes,
+            statusText: status,
+          ),
+        );
+      }
+
+      RelayBlobStoreReceipt uploadReceipt;
+      uploadReceipt = await diagnostic.trace(
+        DiagnosticEventCode.relayUpload,
+        DiagnosticComponent.relay,
+        DiagnosticStage.upload,
+        () async {
+          try {
+            return await _facade.uploadBlobWithReceipt(
+              scopeKind: scopeKind,
+              targetId: targetId,
+              fileName: fileName,
+              mimeType: mimeType,
+              bytes: payloadBytes,
+              blobId: 'blob:$messageId',
+              onProgress: progress,
+            );
+          } on UnsupportedError {
+            final legacyBlobId = await _facade.uploadBlob(
+              scopeKind: scopeKind,
+              targetId: targetId,
+              fileName: fileName,
+              mimeType: mimeType,
+              bytes: payloadBytes,
+              blobId: 'blob:$messageId',
+              onProgress: progress,
+            );
+            return RelayBlobStoreReceipt(
+              blobId: legacyBlobId,
+              relayServers: const <String>[],
+            );
+          }
+        },
+        classify: (error) => error is RelayUnavailableException
+            ? DiagnosticReason.relayUnavailable
+            : error is RelayWriteException
+            ? DiagnosticReason.quorumNotReached
+            : classifyDiagnosticError(error),
+      );
+      if (isCancelled()) {
+        throw const FileTransferCancelledException();
+      }
+      logQueue(
+        'upload blob done peer=$chatPeerId messageId=$messageId blobId=${uploadReceipt.blobId}',
+      );
+      AppFileLogger.log(
+        '[media] timing stage=relay_upload elapsed_ms=${timing.elapsedMilliseconds}',
+        diagnostic: true,
+      );
+      return ChatMediaOutboundUploadResult(
+        blobId: uploadReceipt.blobId,
+        relayServers: uploadReceipt.relayServers,
+        originalBytes: originalBytes,
+      );
+    },
+    classify: (error) => error is FileTransferCancelledException
+        ? DiagnosticReason.cancelled
+        : classifyDiagnosticError(error),
+  );
 
   Future<ChatMediaLocalSaveResult> saveLocalMedia({
     required String peerId,
@@ -208,21 +304,26 @@ class ChatMediaOutboundService {
         bytes: fileBytes,
       );
     }
-    final thumbnailPath = localPath == null || localPath.isEmpty
-        ? null
-        : await ensureThumbnail(
-            Message(
-              id: messageId,
-              peerId: peerId,
-              text: fileName,
-              incoming: false,
-              timestamp: DateTime.now(),
-              kind: MessageKind.file,
-              fileName: fileName,
-              mimeType: mimeType,
-              localFilePath: localPath,
-            ),
-          );
+    String? thumbnailPath;
+    if (localPath != null && localPath.isNotEmpty) {
+      try {
+        thumbnailPath = await ensureThumbnail(
+          Message(
+            id: messageId,
+            peerId: peerId,
+            text: fileName,
+            incoming: false,
+            timestamp: DateTime.now(),
+            kind: MessageKind.file,
+            fileName: fileName,
+            mimeType: mimeType,
+            localFilePath: localPath,
+          ),
+        );
+      } catch (_) {
+        AppFileLogger.log('[chat_media] outgoing thumbnail deferred');
+      }
+    }
     return ChatMediaLocalSaveResult(
       localPath: localPath,
       thumbnailPath: thumbnailPath,

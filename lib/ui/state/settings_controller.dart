@@ -8,6 +8,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'qr_payload_encoder.dart';
+import 'package:peerlink/features/notifications/application/notification_preview_preferences.dart';
 import 'package:peerlink/features/settings/application/settings_account_membership_service.dart';
 import 'package:peerlink/features/settings/application/settings_controller_dependencies.dart';
 import 'package:peerlink/features/settings/application/settings_controller_models.dart';
@@ -35,6 +36,7 @@ import '../../core/runtime/server_health_coordinator.dart';
 import '../../core/runtime/push_token_service.dart';
 import '../../core/runtime/push_server_sharing_preferences.dart';
 import '../../core/runtime/storage_service.dart';
+import 'package:peerlink/features/profile/application/peer_display_name_api.dart';
 import '../../core/runtime/terms_acceptance_service.dart';
 import '../../core/security/account_identity.dart';
 import '../../core/signaling/signaling_service.dart';
@@ -62,6 +64,9 @@ class SettingsController {
   final MessagingApi messaging;
   final StorageService storage;
   final ProfileMetadataApi profileMetadata;
+  final PeerDisplayNameApi? displayNames;
+  Stream<String> get nameUpdatesStream =>
+      displayNames?.updatesStream ?? const Stream<String>.empty();
   late final ServerHealthCoordinator _health;
   late final AppDataCleanerService _dataCleaner;
   late final PushTokenService _pushTokens;
@@ -73,8 +78,11 @@ class SettingsController {
   late final SettingsAccountMembershipService _accountMembershipService;
   late final PeerAccessControlService _accessControl;
   late final TermsAcceptanceService _termsAcceptance;
+  NotificationPreviewPreferences? _notificationPreview;
   late final String Function(String peerId, {String? fallback})
   _contactDisplayName;
+  Future<void>? _initializeFuture;
+  final bool Function()? isNetworkReady;
 
   SettingsController({
     required this.identity,
@@ -82,7 +90,9 @@ class SettingsController {
     required this.messaging,
     required this.storage,
     required this.profileMetadata,
+    this.displayNames,
     required SettingsControllerDependenciesFactory dependenciesFactory,
+    this.isNetworkReady,
   }) {
     final dependencies = dependenciesFactory(
       identity: identity,
@@ -115,6 +125,7 @@ class SettingsController {
     _pushTokens = dependencies.pushTokens;
     _accessControl = dependencies.accessControl;
     _termsAcceptance = dependencies.termsAcceptance;
+    _notificationPreview = dependencies.notificationPreview;
     _readModelService = dependencies.readModelService;
     _serverConfigService = dependencies.serverConfigService;
     _storageMaintenanceService = dependencies.storageMaintenanceService;
@@ -124,7 +135,13 @@ class SettingsController {
     _contactDisplayName = dependencies.contactDisplayName;
   }
 
-  SecureStorageBox get _settings => storage.getSettings();
+  ApplicationStateBox get _settings => storage.getSettings();
+
+  bool get notificationTextPreviewEnabled =>
+      _notificationPreview?.enabled ?? false;
+  Future<void> setNotificationTextPreviewEnabled(bool enabled) =>
+      _notificationPreview?.setEnabled(enabled) ??
+      Future<void>.error(StateError('Notification preferences unavailable'));
 
   bool get allowMessagesOnlyFromContacts =>
       _accessControl.allowMessagesOnlyFromContacts;
@@ -167,8 +184,12 @@ class SettingsController {
   }
 
   String blockedPeerDisplayName(String peerId) {
-    return _contactDisplayName(peerId, fallback: peerId);
+    return peerDisplayName(peerId);
   }
+
+  String peerDisplayName(String peerId, {String? profileNameHint}) =>
+      displayNames?.displayNameFor(peerId, profileNameHint: profileNameHint) ??
+      _contactDisplayName(peerId, fallback: profileNameHint);
 
   /// Текущий peerId локального узла.
   String get peerId => identity.peerId;
@@ -195,6 +216,8 @@ class SettingsController {
       _pairingStateService.approvedAccountPairingPayload;
   AccountPairingRejectedPayload? get rejectedAccountPairingPayload =>
       _pairingStateService.rejectedAccountPairingPayload;
+  bool get hasActiveAccountPairingSession =>
+      _pairingStateService.loadActiveAccountPairingSessions().isNotEmpty;
   List<AccountDeviceEvent> get accountDeviceEvents =>
       _pairingStateService.accountDeviceEvents;
   String? get endpointId => identity.endpointId;
@@ -707,17 +730,28 @@ class SettingsController {
   }
 
   /// Загружает bootstrap-серверы из storage и применяет их в runtime.
-  Future<void> initialize() async {
-    await _health.initialize();
+  Future<void> initialize() => _initializeFuture ??= _initialize();
+
+  Future<void> _initialize() async {
+    if (isNetworkReady?.call() ?? true) await _health.initialize();
     await _pairingStateService.restorePendingAccountPairingRequest();
     await _pairingStateService.cleanupExpiredIncomingAccountPairingRequests();
-    await applyIncomingAccountMembershipUpdatesIfAvailable();
+    if (isNetworkReady?.call() ?? true) {
+      await applyIncomingAccountMembershipUpdatesIfAvailable();
+    }
     await _readModelService.loadAppVersion();
   }
 
   /// Invite flow needs an explicit retryable failure when defaults are absent.
   Future<void> ensureInitialServerConfigForInvite() {
     return _health.ensureInitialServerConfigForInvite();
+  }
+
+  ServerHealthCoordinator get serverHealth => _health;
+
+  Future<void> attachNetwork() async {
+    await _health.initialize();
+    await applyIncomingAccountMembershipUpdatesIfAvailable();
   }
 
   void dispose() {}
@@ -971,6 +1005,10 @@ class SettingsController {
 
   Future<String?> appLogFilePath() {
     return AppFileLogger.instance.getLogFilePath();
+  }
+
+  Future<void> shareAppLog(Future<bool> Function(List<String> paths) share) {
+    return AppFileLogger.instance.shareLogFiles(peerId, share);
   }
 
   Future<void> clearAppLog() {

@@ -5,11 +5,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import '../runtime/app_file_logger.dart';
+import '../runtime/structured_diagnostic.dart';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
+import '../messaging/inbound_execution.dart';
+import 'bounded_relay_http_transport.dart';
 import 'relay_http_types.dart';
 import 'relay_transfer_status.dart';
 
@@ -19,12 +23,37 @@ class RelayHttpTransport {
 
   const RelayHttpTransport({required this.httpClient, required this.log});
 
+  void _diagnoseFailure<T>(RelayAwaitResult<T> result) {
+    if (!result.timedOut && !result.hasError) return;
+    AppFileLogger.context.event(
+      DiagnosticEventCode.relayTransport,
+      DiagnosticComponent.relay,
+      DiagnosticStage.transport,
+      DiagnosticResult.failed,
+      reason: result.timedOut
+          ? DiagnosticReason.networkTimeout
+          : result.error is RelayResponseTimeout
+          ? DiagnosticReason.networkTimeout
+          : classifyDiagnosticError(result.error!),
+      retryable: true,
+    );
+  }
+
   Future<http.Response?> sendPost(
     Uri uri, {
     required String body,
     required Duration timeout,
     int maxAttempts = 3,
   }) async {
+    if (InboundExecution.current case final execution?) {
+      execution.check(network: true);
+      if (execution.boundedHttp) {
+        return BoundedRelayHttpTransport(
+          parent: this,
+          execution: execution,
+        ).sendPost(uri, body: body, timeout: timeout);
+      }
+    }
     if (httpClient == null) {
       return sendPostDirect(
         uri,
@@ -36,6 +65,7 @@ class RelayHttpTransport {
     final attempts = maxAttempts < 1 ? 1 : maxAttempts;
     Object? lastError;
     for (var attempt = 0; attempt < attempts; attempt++) {
+      InboundExecution.current?.check(network: true);
       try {
         final request = http.Request('POST', uri)
           ..persistentConnection = false
@@ -108,12 +138,22 @@ class RelayHttpTransport {
     RelayDownloadProgressCallback? onProgress,
     required Duration timeout,
   }) async {
+    if (InboundExecution.current case final execution?) {
+      execution.check(network: true);
+      if (execution.boundedHttp) {
+        return BoundedRelayHttpTransport(
+          parent: this,
+          execution: execution,
+        ).sendGet(uri, timeout: timeout);
+      }
+    }
     if (httpClient == null) {
       return sendGetDirect(uri, onProgress: onProgress, timeout: timeout);
     }
 
     Object? lastError;
     for (var attempt = 0; attempt < 3; attempt++) {
+      InboundExecution.current?.check(network: true);
       try {
         final request = http.Request('GET', uri)
           ..persistentConnection = false
@@ -192,6 +232,7 @@ class RelayHttpTransport {
         return;
       }
       timeoutTimer?.cancel();
+      _diagnoseFailure(result);
       completer.complete(result);
     }
 
@@ -229,6 +270,7 @@ class RelayHttpTransport {
     final attempts = maxAttempts < 1 ? 1 : maxAttempts;
     Object? lastError;
     for (var attempt = 0; attempt < attempts; attempt++) {
+      InboundExecution.current?.check(network: true);
       final client = createRawHttpClientForUri(uri, timeout: timeout);
       try {
         final requestResult = await awaitHttpOperation(
@@ -327,6 +369,7 @@ class RelayHttpTransport {
   }) async {
     Object? lastError;
     for (var attempt = 0; attempt < 3; attempt++) {
+      InboundExecution.current?.check(network: true);
       final client = createRawHttpClientForUri(uri, timeout: timeout);
       try {
         final requestResult = await awaitHttpOperation(
@@ -435,6 +478,7 @@ class RelayHttpTransport {
         return;
       }
       idleTimer?.cancel();
+      _diagnoseFailure(result);
       unawaited(subscription?.cancel());
       completer.complete(result);
     }
@@ -506,6 +550,7 @@ class RelayHttpTransport {
         return;
       }
       idleTimer?.cancel();
+      _diagnoseFailure(result);
       unawaited(subscription?.cancel());
       completer.complete(result);
     }

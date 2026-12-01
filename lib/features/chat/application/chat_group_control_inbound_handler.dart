@@ -4,6 +4,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+import 'package:peerlink/features/chat/application/group_admin_delegation_validator.dart';
 import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 
 import 'package:peerlink/core/messaging/chat_service.dart';
@@ -39,6 +40,7 @@ class ChatGroupControlInboundHandler {
     appendMessage,
     required void Function(String peerId) notifyMessageUpdated,
     required String localPeerId,
+    required Future<void> Function(Chat chat, String inviter) requestInviter,
   }) async {
     final resolvedPayload = payload ?? normalizePayload(msg.text);
     final sourcePeer = sourcePeerId(msg);
@@ -66,6 +68,23 @@ class ChatGroupControlInboundHandler {
     final resolvedOwner = (ownerPeerId != null && ownerPeerId.isNotEmpty)
         ? ownerPeerId
         : sourcePeer;
+    final existing = chats[groupId];
+    final rejoining =
+        existing != null && !existing.memberPeerIds.contains(localPeerId);
+    final existingOwner = existing?.ownerPeerId;
+    if (existingOwner != null && existingOwner != resolvedOwner) return;
+    if (!await _isTrustedInviteAuthority(
+      sourcePeerId: sourcePeer,
+      groupId: groupId,
+      ownerPeerId: resolvedOwner,
+      raw: resolvedPayload.raw,
+      existing: existing,
+    )) {
+      logGroupFlow(
+        'group invite drop: untrusted authority group=$groupId from=$sourcePeer',
+      );
+      return;
+    }
     if (isGroupDeleted(groupId)) {
       if (resolvedOwner != localPeerId) {
         logGroupFlow(
@@ -92,6 +111,20 @@ class ChatGroupControlInboundHandler {
     chat.isGroup = true;
     chat.memberPeerIds = memberPeerIds.toList(growable: false);
     chat.ownerPeerId = resolvedOwner;
+    final admins = resolvedPayload.raw['adminPeerIds'];
+    final version = resolvedPayload.raw['delegationVersion'];
+    if (sourcePeer == resolvedOwner &&
+        admins is List &&
+        version is int &&
+        version >= chat.delegationVersion) {
+      if (version > chat.delegationVersion) chat.adminDelegations = {};
+      chat.delegationVersion = version;
+      chat.adminPeerIds = admins
+          .whereType<String>()
+          .where((id) => id != resolvedOwner && memberPeerIds.contains(id))
+          .toSet()
+          .toList();
+    }
     chats[groupId] = chat;
     logGroupFlow(
       'group invite applied group=$groupId from=$sourcePeer members=${chat.memberPeerIds.length}',
@@ -103,12 +136,44 @@ class ChatGroupControlInboundHandler {
       text: 'Вас пригласили в чат "$groupName"',
       senderPeerId: sourcePeer,
       incoming: true,
-      timestamp: DateTime.now(),
+      timestamp: msg.sentAt,
       status: MessageStatus.sent,
       isRead: false,
     );
     await appendMessage(groupId, invitationMessage);
     notifyMessageUpdated(groupId);
+    if (sourcePeer != resolvedOwner &&
+        (!chat.isAdmin(sourcePeer) || rejoining)) {
+      await requestInviter(chat, sourcePeer);
+    }
+  }
+
+  Future<bool> _isTrustedInviteAuthority({
+    required String sourcePeerId,
+    required String groupId,
+    required String ownerPeerId,
+    required Map<String, dynamic> raw,
+    required Chat? existing,
+  }) async {
+    if (sourcePeerId == ownerPeerId) return true;
+    final token = raw['adminDelegation'];
+    if (token is! Map<String, dynamic>) return false;
+    final version = token['delegationVersion'];
+    if (version is! int ||
+        (existing != null &&
+            (version < existing.delegationVersion ||
+                (version == existing.delegationVersion &&
+                    version > 0 &&
+                    !existing.isAdmin(sourcePeerId))))) {
+      return false;
+    }
+    return GroupAdminDelegationValidator.isUsable(
+      token,
+      groupId: groupId,
+      adminPeerId: sourcePeerId,
+      delegationVersion: version,
+      requiredPermissions: const {'members:add'},
+    );
   }
 
   Future<void> handleKey(

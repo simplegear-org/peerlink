@@ -8,6 +8,7 @@ import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 
 import 'package:peerlink/core/messaging/chat_service.dart';
 import 'package:peerlink/core/runtime/app_file_logger.dart';
+import 'package:peerlink/core/runtime/structured_diagnostic.dart';
 import 'package:peerlink/features/chat/domain/chat.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import 'package:peerlink/features/chat/application/chat_controller_models.dart';
@@ -41,6 +42,10 @@ class ChatDirectBlobInboundHandler {
       required String fromPeerId,
       required String message,
       required int badgeCount,
+      String? chatId,
+      String? messageId,
+      String? senderPeerId,
+      String? groupTitle,
     })
     showMessageNotification,
   }) async {
@@ -55,7 +60,7 @@ class ChatDirectBlobInboundHandler {
 
     AppFileLogger.log(
       '[chat_media] inbound-direct peerId=$peerId groupId=- '
-      'messageId=$messageId blobId=$blobId fileName=${fileName.isEmpty ? '-' : fileName} '
+      'messageId=$messageId blobId=$blobId metadata=redacted '
       'bytes=${blobRef.fileSizeBytes ?? 0} transferStatus=$incomingRelayFetchStatus',
     );
 
@@ -72,7 +77,7 @@ class ChatDirectBlobInboundHandler {
         blobId.isEmpty) {
       AppFileLogger.log(
         '[chat_media] inbound-direct-failed peerId=$peerId groupId=- '
-        'messageId=$messageId blobId=$blobId fileName=${fileName.isEmpty ? '-' : fileName} '
+        'messageId=$messageId blobId=$blobId metadata=redacted '
         'exception=invalid-blob-ref contentKind=$contentKind',
       );
       return;
@@ -91,7 +96,8 @@ class ChatDirectBlobInboundHandler {
           text: fileName,
           senderPeerId: peerId,
           incoming: true,
-          timestamp: DateTime.now(),
+          timestamp: msg.sentAt,
+          mediaReceivedAt: DateTime.now().toUtc(),
           kind: MessageKind.file,
           fileName: fileName,
           mimeType: blobRef.mimeType,
@@ -116,7 +122,7 @@ class ChatDirectBlobInboundHandler {
       AppFileLogger.log(
         '[chat_media] inbound-direct-appended peerId=$peerId groupId=- '
         'messageId=$messageId blobId=$blobId '
-        'transferId=${chat.messages.last.transferId ?? '-'} fileName=$fileName '
+        'transferId=${chat.messages.last.transferId ?? '-'} metadata=redacted '
         'bytes=${blobRef.fileSizeBytes ?? 0} '
         'localFilePath=${chat.messages.last.localFilePath ?? '-'} '
         'transferStatus=${chat.messages.last.transferStatus ?? '-'}',
@@ -130,6 +136,7 @@ class ChatDirectBlobInboundHandler {
         force: false,
       );
     } else if (shouldAutoRestoreIncomingMedia(chat.messages[existingIndex])) {
+      await persistLoadedChat(peerId);
       notifyMessageUpdated(peerId);
       restoreMediaInBackground(
         chat.messages[existingIndex],
@@ -137,6 +144,7 @@ class ChatDirectBlobInboundHandler {
         force: false,
       );
     } else {
+      await persistLoadedChat(peerId);
       notifyMessageUpdated(peerId);
     }
 
@@ -150,12 +158,21 @@ class ChatDirectBlobInboundHandler {
         mimeType: blobRef.mimeType,
       ),
     );
-    await showMessageNotification(
-      fromPeerId: chat.name,
-      message: fileName,
-      badgeCount: unreadMessagesCount(),
-    ).catchError((error) {
-      developer.log('notification error: $error', name: 'chat');
-    });
+    await AppFileLogger.context
+        .trace(
+          DiagnosticEventCode.chatNotificationDispatch,
+          DiagnosticComponent.chat,
+          DiagnosticStage.notification,
+          () => showMessageNotification(
+            fromPeerId: chat.name,
+            message: fileName,
+            chatId: peerId,
+            messageId: messageId,
+            badgeCount: unreadMessagesCount(),
+          ),
+        )
+        .catchError((Object _) {
+          // The trace records the sanitized failure; durable delivery stays valid.
+        });
   }
 }

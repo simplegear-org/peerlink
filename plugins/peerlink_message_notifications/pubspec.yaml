@@ -1,0 +1,15 @@
+name: peerlink_message_notifications
+description: Android notification port for durable PeerLink message alerts.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.8.0
+  flutter: ">=3.22.0"
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: org.simplegear.peerlink_message_notifications
+        pluginClass: PeerlinkMessageNotificationsPlugin

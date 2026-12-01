@@ -48,6 +48,9 @@ android {
 
     buildTypes {
         release {
+            // Explicit local acceptance build only. Same signing key and app data;
+            // never enable for a distributed artifact. Default remains false.
+            isDebuggable = providers.gradleProperty("peerlinkStoragePrivacyProbe").orNull == "true"
             signingConfig = if (keystorePropertiesFile.exists()) {
                 signingConfigs.getByName("release")
             } else {
@@ -74,6 +77,7 @@ flutter {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation(platform("com.google.firebase:firebase-bom:34.7.0"))
     implementation("com.android.installreferrer:installreferrer:2.2")
     implementation("com.google.firebase:firebase-messaging")

@@ -305,6 +305,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.9.0"
+  cryptography_flutter:
+    dependency: "direct main"
+    description:
+      path: "third_party/cryptography_flutter"
+      relative: true
+    source: path
+    version: "2.3.4"
   csslib:
     dependency: transitive
     description:
@@ -402,12 +409,11 @@ packages:
     source: hosted
     version: "13.1.0"
   file_picker_darwin:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: file_picker_darwin
-      sha256: deb3ff69d58656b885c85bc1627f09ecb79860f272a5e7577149582ede4dce5d
-      url: "https://pub.dev"
-    source: hosted
+      path: "third_party/file_picker_darwin"
+      relative: true
+    source: path
     version: "2.1.0"
   file_picker_linux:
     dependency: transitive
@@ -460,10 +466,9 @@ packages:
   firebase_messaging:
     dependency: "direct main"
     description:
-      name: firebase_messaging
-      sha256: "55cf1000dd72d229ebff3ce6a399bd35705a7675275478b31308afd90ac85751"
-      url: "https://pub.dev"
-    source: hosted
+      path: "third_party/firebase_messaging"
+      relative: true
+    source: path
     version: "16.5.0"
   firebase_messaging_platform_interface:
     dependency: transitive
@@ -908,6 +913,20 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.3.0"
+  peerlink_message_notifications:
+    dependency: "direct main"
+    description:
+      path: "plugins/peerlink_message_notifications"
+      relative: true
+    source: path
+    version: "0.1.0"
+  peerlink_storage_protection:
+    dependency: "direct main"
+    description:
+      path: "plugins/peerlink_storage_protection"
+      relative: true
+    source: path
+    version: "0.1.0"
   petitparser:
     dependency: transitive
     description:
@@ -1178,21 +1197,13 @@ packages:
     source: hosted
     version: "1.10.2"
   sqlite3:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: sqlite3
       sha256: "64b2c63c8232dd20d14b34105a81ebfd74320442e8451f836179ec89986aa478"
       url: "https://pub.dev"
     source: hosted
     version: "3.5.1"
-  sqlite3_flutter_libs:
-    dependency: "direct main"
-    description:
-      name: sqlite3_flutter_libs
-      sha256: eeb9e3a45207649076b808f8a5a74d68770d0b7f26ccef6d5f43106eee5375ad
-      url: "https://pub.dev"
-    source: hosted
-    version: "0.5.42"
   sqlparser:
     dependency: transitive
     description:

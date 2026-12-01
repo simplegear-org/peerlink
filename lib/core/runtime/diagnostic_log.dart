@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
-import 'dart:developer' as developer;
 
 import 'app_file_logger.dart';
 
@@ -19,22 +18,11 @@ void log(
   StackTrace? stackTrace,
   Zone? zone,
 }) {
-  if (!AppFileLogger.shouldLog(
-    message,
-    error: error,
-    stackTrace: stackTrace,
-    level: level,
-  )) {
-    return;
-  }
-  developer.log(
+  AppFileLogger.log(
     message,
     name: name,
-    time: time,
-    sequenceNumber: sequenceNumber,
     level: level,
     error: error,
     stackTrace: stackTrace,
-    zone: zone,
   );
 }

@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'package:flutter/material.dart';
+import 'dart:async';
 
 import '../../core/calls/call_log_entry.dart';
 import '../../core/calls/call_models.dart';
@@ -20,11 +21,12 @@ import '../../features/notifications/application/notification_mute_preferences.d
 import '../state/presence_service.dart';
 import '../theme/app_theme.dart';
 import 'chat_screen.dart';
-import 'calls_screen_presenter.dart';
 import 'calls_screen_styles.dart';
 import 'calls_screen_view.dart';
+import '../performance/ui_performance_telemetry.dart';
 
 class CallsScreen extends StatefulWidget {
+  final bool isVisible;
   final CallsApi calls;
   final ChatController controller;
   final CallsController callsController;
@@ -33,11 +35,13 @@ class CallsScreen extends StatefulWidget {
   final AvatarService avatarService;
   final PeerProfileReadApi peerProfile;
   final NotificationMutePreferences? notificationMutes;
+  final UiPerformanceTelemetry? performanceTelemetry;
   final int refreshVersion;
   final Future<void> Function()? onHistoryChanged;
 
   const CallsScreen({
     super.key,
+    this.isVisible = true,
     required this.calls,
     required this.controller,
     required this.callsController,
@@ -46,6 +50,7 @@ class CallsScreen extends StatefulWidget {
     required this.avatarService,
     required this.peerProfile,
     this.notificationMutes,
+    this.performanceTelemetry,
     required this.refreshVersion,
     this.onHistoryChanged,
   });
@@ -55,17 +60,23 @@ class CallsScreen extends StatefulWidget {
 }
 
 class _CallsScreenState extends State<CallsScreen> {
-  static const CallsScreenPresenter _presenter = CallsScreenPresenter();
-
   List<CallLogEntry> _entries = const <CallLogEntry>[];
   bool _loading = true;
   String? _callingPeerId;
+  StreamSubscription<String>? _nameSubscription;
 
   @override
   void initState() {
     super.initState();
     widget.contactsController.addListener(_handleContactsChanged);
-    _load();
+    _nameSubscription = widget.peerProfile.updatesStream.listen((peerId) {
+      if (_entries.any((entry) => entry.peerId == peerId)) {
+        _handleContactsChanged();
+      }
+    });
+    if (widget.isVisible) {
+      _load();
+    }
   }
 
   @override
@@ -75,19 +86,23 @@ class _CallsScreenState extends State<CallsScreen> {
       oldWidget.contactsController.removeListener(_handleContactsChanged);
       widget.contactsController.addListener(_handleContactsChanged);
     }
-    if (oldWidget.refreshVersion != widget.refreshVersion) {
+    if (!oldWidget.isVisible && widget.isVisible) {
+      _load();
+    } else if (widget.isVisible &&
+        oldWidget.refreshVersion != widget.refreshVersion) {
       _load();
     }
   }
 
   @override
   void dispose() {
+    _nameSubscription?.cancel();
     widget.contactsController.removeListener(_handleContactsChanged);
     super.dispose();
   }
 
   void _handleContactsChanged() {
-    if (!mounted) {
+    if (!mounted || !widget.isVisible) {
       return;
     }
     setState(() {});
@@ -96,6 +111,11 @@ class _CallsScreenState extends State<CallsScreen> {
   Future<void> _load() async {
     final entries = await widget.callsController.loadEntries();
     if (!mounted) {
+      return;
+    }
+    if (!widget.isVisible) {
+      _entries = entries;
+      _loading = false;
       return;
     }
     setState(() {
@@ -175,6 +195,12 @@ class _CallsScreenState extends State<CallsScreen> {
   }
 
   Future<void> _redial(_CallListItem item) async {
+    if (!widget.controller.networkReady) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(context.strings.offline)));
+      return;
+    }
     final entry = item.primary;
     if (entry.peerId.trim().isEmpty) {
       return;
@@ -276,6 +302,7 @@ class _CallsScreenState extends State<CallsScreen> {
           avatarService: widget.avatarService,
           peerProfile: widget.peerProfile,
           notificationMutes: widget.notificationMutes,
+          performanceTelemetry: widget.performanceTelemetry,
         ),
       ),
     );
@@ -430,7 +457,7 @@ class _CallsScreenState extends State<CallsScreen> {
   }
 
   String _displayName(CallLogEntry entry) {
-    return _presenter.displayNameFor(entry, widget.contactsController.contacts);
+    return widget.peerProfile.readForPeer(entry.peerId).preferredDisplayName;
   }
 }
 

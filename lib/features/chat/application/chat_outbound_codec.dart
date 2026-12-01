@@ -6,6 +6,8 @@
 
 import 'dart:convert';
 
+import 'package:peerlink/core/security/group_key_version_hint.dart';
+
 import 'package:peerlink/features/chat/domain/chat.dart';
 
 class ChatOutboundCodec {
@@ -20,6 +22,13 @@ class ChatOutboundCodec {
       '__peerlink_group_chat_delete_v1__:';
   static const String groupMembersPrefix = '__peerlink_group_members_v1__:';
   static const String groupKeyPrefix = '__peerlink_group_key_v1__:';
+  static const String groupKeyAckPrefix = '__peerlink_group_key_ack_v1__:';
+
+  String encodeGroupKeyAck(String groupId, int version, String fingerprint) =>
+      '$groupKeyAckPrefix${jsonEncode({'type': 'group_key_ack', 'v': 1, 'groupId': groupId, 'keyVersion': version, 'keyFingerprint': fingerprint, 'senderPeerId': _localPeerId()})}';
+
+  static Map<String, dynamic>? decodeGroupKeyAck(String text) =>
+      _decodePrefixedJson(text, groupKeyAckPrefix);
   static const String groupKeyRequestPrefix =
       '__peerlink_group_key_request_v1__:';
   static const String groupSecurePrefix = '__peerlink_group_secure_v1__:';
@@ -33,6 +42,8 @@ class ChatOutboundCodec {
     required Chat groupChat,
     required String groupKeyBase64,
     required int keyVersion,
+    bool requestAck = false,
+    List<String>? issuedMembers,
   }) {
     final payload = <String, dynamic>{
       'type': 'group_key',
@@ -41,6 +52,8 @@ class ChatOutboundCodec {
       'groupName': groupChat.name,
       'ownerPeerId': groupChat.ownerPeerId ?? _localPeerId(),
       'groupKey': groupKeyBase64,
+      if (requestAck) 'requestAck': true,
+      'epochMembers': ?issuedMembers,
       'keyVersion': keyVersion,
       'senderPeerId': _localPeerId(),
       'createdAt': DateTime.now().toIso8601String(),
@@ -52,6 +65,10 @@ class ChatOutboundCodec {
     required String groupId,
     required String ownerPeerId,
     required String failedMessageId,
+    int? currentKeyVersion,
+    int? requestedKeyVersion,
+    String? failedSenderPeerId,
+    String? currentKeyFingerprint,
   }) {
     final payload = <String, dynamic>{
       'type': 'group_key_request',
@@ -60,6 +77,10 @@ class ChatOutboundCodec {
       'ownerPeerId': ownerPeerId,
       'requesterPeerId': _localPeerId(),
       'failedMessageId': failedMessageId,
+      'currentKeyVersion': ?currentKeyVersion,
+      'requestedKeyVersion': ?requestedKeyVersion,
+      'failedSenderPeerId': ?failedSenderPeerId,
+      'currentKeyFingerprint': ?currentKeyFingerprint,
       'createdAt': DateTime.now().toIso8601String(),
     };
     return '$groupKeyRequestPrefix${jsonEncode(payload)}';
@@ -70,6 +91,9 @@ class ChatOutboundCodec {
     required String groupName,
     required List<String> memberPeerIds,
     required String ownerPeerId,
+    Map<String, dynamic>? adminDelegation,
+    List<String>? adminPeerIds,
+    int? delegationVersion,
   }) {
     final payload = <String, dynamic>{
       'type': 'group_invite',
@@ -79,6 +103,9 @@ class ChatOutboundCodec {
       'memberPeerIds': memberPeerIds,
       'inviterPeerId': _localPeerId(),
       'ownerPeerId': ownerPeerId,
+      'adminDelegation': ?adminDelegation,
+      'adminPeerIds': ?adminPeerIds,
+      'delegationVersion': ?delegationVersion,
       'createdAt': DateTime.now().toIso8601String(),
     };
     return '$groupInvitePrefix${jsonEncode(payload)}';
@@ -169,6 +196,7 @@ class ChatOutboundCodec {
     required Chat groupChat,
     required String action,
     required List<String> changedPeerIds,
+    int? membershipVersion,
     List<String>? memberPeerIds,
     String? avatarBlobId,
     String? avatarMimeType,
@@ -182,7 +210,12 @@ class ChatOutboundCodec {
       'groupName': groupChat.name,
       'ownerPeerId': groupChat.ownerPeerId ?? _localPeerId(),
       'memberPeerIds': memberPeerIds ?? groupChat.memberPeerIds,
+      'adminPeerIds': groupChat.adminPeerIds,
+      'delegationVersion': groupChat.delegationVersion,
+      if (action != 'confirm_inviter' && action != 'request_inviter')
+        'adminDelegations': groupChat.adminDelegations,
       'changedPeerIds': changedPeerIds,
+      'membershipKeyVersion': ?membershipVersion,
       'action': action,
       'senderPeerId': _localPeerId(),
       'createdAt': DateTime.now().toIso8601String(),
@@ -199,8 +232,19 @@ class ChatOutboundCodec {
     if (avatarUpdatedAtMs != null && avatarUpdatedAtMs > 0) {
       payload['avatarUpdatedAtMs'] = avatarUpdatedAtMs;
     }
+    if (action == 'avatar' && groupChat.avatarRevision > 0) {
+      payload['avatarRevision'] = groupChat.avatarRevision;
+    }
     return '$groupMembersPrefix${jsonEncode(payload)}';
   }
+
+  static String encodeMembershipCheck({
+    required String groupId,
+    required String ownerPeerId,
+    required String nonce,
+    required bool absent,
+  }) =>
+      '$groupMembersPrefix${jsonEncode({'groupId': groupId, 'ownerPeerId': ownerPeerId, 'action': absent ? 'self_absent' : 'check_self', 'memberPeerIds': const <String>[], 'nonce': nonce})}';
 
   String encodeDirectBlobRefPayload({
     required String peerId,
@@ -270,6 +314,15 @@ class ChatOutboundCodec {
       _decodePrefixedJson(text, groupKeyRequestPrefix);
   Map<String, dynamic>? decodeGroupSecurePayloadRaw(String text) =>
       _decodePrefixedJson(text, groupSecurePrefix);
+
+  /// Extract the version carried by the actual encrypted envelope, never
+  /// by re-reading a mutable current key after the send.
+  int? groupSecureKeyVersionHint(String text, {required String groupId}) {
+    final payload = decodeGroupSecurePayloadRaw(text);
+    if (payload == null || payload['groupId'] != groupId) return null;
+    return parseGroupKeyVersionHint(payload['keyVersion']);
+  }
+
   Map<String, dynamic>? decodeGroupBlobRefPayload(String text) =>
       _decodePrefixedJson(text, groupBlobRefPrefix);
   Map<String, dynamic>? decodeDirectBlobRefPayload(String text) =>
@@ -415,7 +468,7 @@ class ChatOutboundCodec {
     }
   }
 
-  Map<String, dynamic>? _decodePrefixedJson(String text, String prefix) {
+  static Map<String, dynamic>? _decodePrefixedJson(String text, String prefix) {
     if (!text.startsWith(prefix)) {
       return null;
     }

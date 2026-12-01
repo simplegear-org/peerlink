@@ -1,10 +1,15 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:peerlink/core/messaging/chat_service.dart';
 import 'package:peerlink/core/runtime/peer_access_control_service.dart';
 import 'package:peerlink/core/runtime/storage_service.dart';
+import 'package:peerlink/core/runtime/structured_diagnostic.dart';
 import 'package:peerlink/features/chat/application/chat_controller_models.dart';
+import 'package:peerlink/features/chat/application/chat_direct_blob_inbound_handler.dart';
 import 'package:peerlink/features/chat/application/chat_group_content_inbound_handler.dart';
 import 'package:peerlink/features/chat/application/chat_inbound_classifier.dart';
 import 'package:peerlink/features/chat/application/chat_inbound_service.dart';
@@ -58,11 +63,71 @@ void main() {
     );
   });
 
+  test('self echo is rejected before append, notification or status', () async {
+    final service = ChatInboundService(
+      facade: _FakeNodeFacade(),
+      localPeerIdProvider: () => 'local-peer',
+      settingsBox: _FakeStorageBox(),
+      avatarService: _FakeAvatarService(),
+      accessControl: _allowAllAccessControl(storage),
+      inboundClassifier: _emptyInboundClassifier(),
+    );
+    final appended = <Message>[];
+    var notified = false;
+
+    await service.handleIncomingMessage(
+      ChatMessage(id: 'm1', peerId: ' local-peer ', text: 'hello'),
+      handleIncomingGroupInvite: (_, _) async =>
+          fail('unexpected group invite'),
+      handleIncomingGroupKey: (_, _) async => fail('unexpected group key'),
+      handleIncomingGroupKeyRequest: (_, _) async =>
+          fail('unexpected group key request'),
+      handleIncomingGroupDelete: (_, _) async =>
+          fail('unexpected group delete'),
+      handleIncomingGroupChatDelete: (_, _) async =>
+          fail('unexpected group chat delete'),
+      handleIncomingGroupMembersUpdate: (_, _) async =>
+          fail('unexpected members update'),
+      handleIncomingGroupMessage: (_, _) async =>
+          fail('unexpected group message'),
+      handleIncomingGroupSecureMessage: (_, _) async =>
+          fail('unexpected group secure'),
+      handleIncomingDirectBlobRef: (_, _) async =>
+          fail('unexpected direct blob'),
+      handleIncomingMessageReceipt: (_) async =>
+          fail('unexpected message receipt'),
+      removeMessageWithMediaCleanup: (_, _) async => false,
+      removeMessageByAuthorWithMediaCleanup: (_, _, _) async => false,
+      isGroupDeletePayload: (_) => false,
+      setStatus: (_, _, {error}) {},
+      appendMessage: (_, message) async => appended.add(message),
+      unreadMessagesCount: () => 0,
+      notifyMessageUpdated: (_) => notified = true,
+      notifyNewMessage: (_) => notified = true,
+      showMessageNotification:
+          ({
+            required fromPeerId,
+            required message,
+            required badgeCount,
+            String? chatId,
+            String? messageId,
+            String? senderPeerId,
+            String? groupTitle,
+          }) async {
+            notified = true;
+          },
+    );
+
+    expect(appended, isEmpty);
+    expect(notified, isFalse);
+  });
+
   test(
     'unknown peer with contacts-only does not append direct message',
     () async {
       final service = ChatInboundService(
         facade: _FakeNodeFacade(),
+        localPeerIdProvider: () => 'local-peer',
         settingsBox: _FakeStorageBox(),
         avatarService: _FakeAvatarService(),
         accessControl: _allowAllAccessControl(storage),
@@ -105,6 +170,10 @@ void main() {
               required fromPeerId,
               required message,
               required badgeCount,
+              String? chatId,
+              String? messageId,
+              String? senderPeerId,
+              String? groupTitle,
             }) async {
               notified = true;
             },
@@ -120,6 +189,7 @@ void main() {
     await accessControl.blockPeer('blocked-peer');
     final service = ChatInboundService(
       facade: _FakeNodeFacade(),
+      localPeerIdProvider: () => 'local-peer',
       settingsBox: _FakeStorageBox(),
       avatarService: _FakeAvatarService(),
       accessControl: accessControl,
@@ -161,15 +231,140 @@ void main() {
             required fromPeerId,
             required message,
             required badgeCount,
+            String? chatId,
+            String? messageId,
+            String? senderPeerId,
+            String? groupTitle,
           }) async {},
     );
 
     expect(appended, isEmpty);
   });
 
+  for (final failNotification in [false, true]) {
+    test(
+      'direct media uses its stored identity for notification (failure=$failNotification)',
+      () async {
+        final handler = ChatDirectBlobInboundHandler();
+        final chat = Chat(
+          peerId: 'sender-peer',
+          name: 'Sender',
+          messagesLoaded: true,
+          hasMoreMessages: false,
+        );
+        var persisted = false;
+        (String, String?, String?, bool)? notification;
+        final records = <String>[];
+        final context = DiagnosticLogger(
+          console: (_) {},
+          file: records.add,
+          enabled: (_) => true,
+        ).context();
+
+        await context.run(
+          () => handler.handleIncomingDirectBlobRef(
+            ChatMessage(
+              id: 'relay-1',
+              peerId: 'sender-peer',
+              sentAtMs: 1720000000000,
+              text: 'blob-ref',
+            ),
+            const IncomingBlobRefPayload(
+              targetKind: 'direct',
+              chatPeerId: 'sender-peer',
+              messageId: 'media-1',
+              contentKind: 'media',
+              blobId: 'blob-1',
+              fileName: 'photo.jpg',
+              mimeType: 'image/jpeg',
+              fileSizeBytes: 12,
+              textPreview: null,
+              groupName: null,
+              memberPeerIds: <String>[],
+              ownerPeerId: null,
+              raw: <String, dynamic>{'peerId': 'sender-peer'},
+            ),
+            ensureChatLoaded: (_) async {},
+            ensureChat: (_, {fallbackName}) => chat,
+            persistLoadedChat: (_) async => persisted = true,
+            directBlobTransferId:
+                ({
+                  required peerId,
+                  required messageId,
+                  required blobId,
+                  blobRelayServers = const <String>[],
+                }) => '$peerId|$messageId|$blobId',
+            notifyMessageUpdated: (_) {},
+            shouldAutoRestoreIncomingMedia: (_) => false,
+            incomingRelayFetchStatus: 'receiving',
+            restoreMediaInBackground: (_, {required isGroup, force = false}) {},
+            sendDeliveredReceipt: (_, _) async {},
+            notifyNewMessage: (_) {},
+            unreadMessagesCount: () => 0,
+            showMessageNotification:
+                ({
+                  required fromPeerId,
+                  required message,
+                  required badgeCount,
+                  String? chatId,
+                  String? messageId,
+                  String? senderPeerId,
+                  String? groupTitle,
+                }) async {
+                  notification = (fromPeerId, chatId, messageId, persisted);
+                  if (failNotification) {
+                    throw PlatformException(
+                      code: 'native_storage_unavailable',
+                      message: 'private notification failure',
+                    );
+                  }
+                },
+          ),
+        );
+
+        expect(notification, (chat.name, chat.peerId, 'media-1', true));
+        expect(
+          chat.messages.single.timestamp,
+          DateTime.fromMillisecondsSinceEpoch(1720000000000),
+        );
+        final events = records
+            .where((line) => line.startsWith('{'))
+            .map((line) => jsonDecode(line) as Map<String, dynamic>)
+            .where(
+              (event) => event['event_code'] == 'CHAT_NOTIFICATION_DISPATCH',
+            )
+            .toList();
+        expect(events.map((event) => event['stage']), [
+          'notification',
+          'notification',
+        ]);
+        expect(events.map((event) => event['result']), [
+          'start',
+          failNotification ? 'failed' : 'success',
+        ]);
+        expect(
+          events.last['reason_code'],
+          failNotification ? 'storage_unavailable' : 'none',
+        );
+        expect(events.map((event) => event['operation_id']).toSet(), {
+          context.operationId,
+        });
+        for (final value in [
+          'sender-peer',
+          'media-1',
+          'photo.jpg',
+          'private notification failure',
+        ]) {
+          expect(records.join(), isNot(contains(value)));
+        }
+      },
+    );
+  }
+
   test('group blob-ref restores missing group chat summary', () async {
     final service = ChatInboundService(
       facade: _FakeNodeFacade(),
+      localPeerIdProvider: () => 'local-peer',
       settingsBox: _FakeStorageBox(),
       avatarService: _FakeAvatarService(),
       accessControl: _allowAllAccessControl(storage),
@@ -208,6 +403,7 @@ void main() {
         id: 'relay-1',
         peerId: 'group:lost',
         senderPeerId: 'sender-peer',
+        sentAtMs: 1720000000000,
         text: 'encrypted-blob-ref',
       ),
       groupId: 'group:lost',
@@ -259,8 +455,20 @@ void main() {
       notifyNewMessage: (_) {},
       unreadMessagesCount: () => 1,
       showMessageNotification:
-          ({required fromPeerId, required message, required badgeCount}) async {
+          ({
+            required fromPeerId,
+            required message,
+            required badgeCount,
+            String? chatId,
+            String? messageId,
+            String? senderPeerId,
+            String? groupTitle,
+          }) async {
             expect(fromPeerId, 'Recovered Group');
+            expect(chatId, 'group:lost');
+            expect(messageId, 'group-msg-1');
+            expect(senderPeerId, 'sender-peer');
+            expect(groupTitle, 'Recovered Group');
           },
     );
 
@@ -275,11 +483,16 @@ void main() {
     );
     expect(appended.single.peerId, 'group:lost');
     expect(appended.single.text, 'hello');
+    expect(
+      appended.single.timestamp,
+      DateTime.fromMillisecondsSinceEpoch(1720000000000),
+    );
   });
 
   test('group secure restores owner tombstone before decrypting', () async {
     final service = ChatInboundService(
       facade: _FakeNodeFacade(),
+      localPeerIdProvider: () => 'local-peer',
       settingsBox: _FakeStorageBox(),
       avatarService: _FakeAvatarService(),
       accessControl: _allowAllAccessControl(storage),
@@ -356,6 +569,10 @@ void main() {
             required fromPeerId,
             required message,
             required badgeCount,
+            String? chatId,
+            String? messageId,
+            String? senderPeerId,
+            String? groupTitle,
           }) async {},
     );
 
@@ -369,6 +586,7 @@ void main() {
   test('group secure decrypt failure asks owner recovery callback', () async {
     final service = ChatInboundService(
       facade: _FakeNodeFacade(),
+      localPeerIdProvider: () => 'local-peer',
       settingsBox: _FakeStorageBox(),
       avatarService: _FakeAvatarService(),
       accessControl: _allowAllAccessControl(storage),
@@ -443,6 +661,10 @@ void main() {
               required fromPeerId,
               required message,
               required badgeCount,
+              String? chatId,
+              String? messageId,
+              String? senderPeerId,
+              String? groupTitle,
             }) async {},
       ),
       throwsA(isA<GroupInboundDeferredException>()),
@@ -452,4 +674,80 @@ void main() {
     expect(recovery?.sourcePeerId, 'sender-peer');
     expect(recovery?.messageId, 'secure-2');
   });
+
+  test(
+    'group secure MAC failure retains the same envelope on every replay',
+    () async {
+      final service = ChatInboundService(
+        facade: _FakeNodeFacade(),
+        localPeerIdProvider: () => 'local-peer',
+        settingsBox: _FakeStorageBox(),
+        avatarService: _FakeAvatarService(),
+        accessControl: _allowAllAccessControl(storage),
+        inboundClassifier: _emptyInboundClassifier(),
+      );
+
+      for (var attempt = 0; attempt < 2; attempt++) {
+        await expectLater(
+          service.handleIncomingGroupSecureMessage(
+            ChatMessage(
+              id: 'secure-mac',
+              peerId: 'group:lost',
+              senderPeerId: 'sender-peer',
+              text: 'secure-payload',
+            ),
+            payload: const IncomingGroupSecurePayload(
+              groupId: 'group:lost',
+              raw: <String, dynamic>{},
+            ),
+            normalizePayload: (_) => null,
+            isGroupDeleted: (_) => false,
+            shouldRestoreDeletedGroup: (_) => false,
+            restoreDeletedGroup: (_) async {},
+            decryptGroupText: (_) async => throw SecretBoxAuthenticationError(),
+            handleGroupSecureDecryptFailed:
+                ({
+                  required groupId,
+                  required sourcePeerId,
+                  required messageId,
+                }) async {},
+            chats: <String, Chat>{},
+            localPeerId: 'owner-peer',
+            decodeIncomingBlobRefPayload: (_) => null,
+            handleIncomingGroupBlobRef:
+                (
+                  _, {
+                  required groupId,
+                  required groupChat,
+                  required existingGroupChat,
+                  required blobRef,
+                  required notificationSenderLabel,
+                }) async {},
+            persistChatSummary: (_) async {},
+            appendMessage: (_, _) async {},
+            notifyMessageUpdated: (_) {},
+            notifyNewMessage: (_) {},
+            unreadMessagesCount: () => 0,
+            showMessageNotification:
+                ({
+                  required fromPeerId,
+                  required message,
+                  required badgeCount,
+                  String? chatId,
+                  String? messageId,
+                  String? senderPeerId,
+                  String? groupTitle,
+                }) async {},
+          ),
+          throwsA(
+            isA<GroupInboundDeferredException>().having(
+              (error) => error.acknowledgeImmediately,
+              'acknowledgeImmediately',
+              isFalse,
+            ),
+          ),
+        );
+      }
+    },
+  );
 }

@@ -171,13 +171,27 @@ class SettingsScreenSystemActions {
   }
 
   Future<void> shareAppLog(BuildContext context) async {
-    final path = await controller.appLogFilePath();
-    if (!isMounted() || path == null || path.isEmpty) {
-      return;
+    try {
+      await controller.shareAppLog((paths) async {
+        if (!isMounted() || !context.mounted) return false;
+        final box = context.findRenderObject() as RenderBox?;
+        final result = await SharePlus.instance.share(
+          ShareParams(
+            files: paths.map(XFile.new).toList(),
+            text: 'PeerLink X app log',
+            sharePositionOrigin: box == null
+                ? null
+                : box.localToGlobal(Offset.zero) & box.size,
+          ),
+        );
+        return result.status != ShareResultStatus.dismissed;
+      });
+    } catch (_) {
+      if (!isMounted() || !context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(context.strings.fileUnavailableOpen)),
+      );
     }
-    await SharePlus.instance.share(
-      ShareParams(files: [XFile(path)], text: 'PeerLink X app log'),
-    );
   }
 
   Future<void> clearAppLog(BuildContext context) async {

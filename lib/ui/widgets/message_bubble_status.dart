@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 
 import 'package:peerlink/features/chat/domain/message.dart';
 import '../theme/app_theme.dart';
+import 'chat_timestamp_formatter.dart';
 
 class MessageBubbleStatusRow extends StatelessWidget {
   final DateTime timestamp;
@@ -30,7 +31,7 @@ class MessageBubbleStatusRow extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
-          _formatTime(timestamp),
+          formatChatTimestamp(timestamp),
           style: theme.textTheme.labelMedium?.copyWith(
             color: AppTheme.muted,
             fontWeight: FontWeight.w600,
@@ -82,10 +83,4 @@ class _ReceiptIcon extends StatelessWidget {
       ),
     );
   }
-}
-
-String _formatTime(DateTime timestamp) {
-  final hour = timestamp.hour.toString().padLeft(2, '0');
-  final minute = timestamp.minute.toString().padLeft(2, '0');
-  return '$hour:$minute';
 }

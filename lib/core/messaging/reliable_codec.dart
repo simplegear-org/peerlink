@@ -119,3 +119,61 @@ Uint8List buildReliableGroupMembersSignaturePayload({
       '$id|$from|$groupId|$ownerPeerId|$membersPart|$timestampMs|$ttlSeconds';
   return Uint8List.fromList(utf8.encode(header));
 }
+
+Uint8List buildReliableOwnerGroupMembersV3SignaturePayload({
+  required String id,
+  required String from,
+  required String groupId,
+  required String ownerPeerId,
+  required List<String> memberPeerIds,
+  required int timestampMs,
+  required int ttlSeconds,
+  required int delegationVersion,
+}) {
+  final members = List<String>.from(memberPeerIds)..sort();
+  return Uint8List.fromList(
+    utf8.encode(
+      'v3|$id|$from|$groupId|$ownerPeerId|${members.join(',')}|$timestampMs|$ttlSeconds|$delegationVersion',
+    ),
+  );
+}
+
+Uint8List buildReliableGroupAdminDelegationPayload({
+  required String groupId,
+  required String adminPeerId,
+  required List<String> permissions,
+  required int expiresAtMs,
+  required int delegationVersion,
+  required List<String> protectedPeerIds,
+}) {
+  final rights = List<String>.from(permissions)..sort();
+  final protected = List<String>.from(protectedPeerIds)..sort();
+  return Uint8List.fromList(
+    utf8.encode(
+      'v1|$groupId|$adminPeerId|${rights.join(',')}|$expiresAtMs|$delegationVersion|${protected.join(',')}',
+    ),
+  );
+}
+
+Uint8List buildReliableDelegatedGroupMembersSignaturePayload({
+  required String id,
+  required String from,
+  required String groupId,
+  required String ownerPeerId,
+  required List<String> memberPeerIds,
+  required int timestampMs,
+  required int ttlSeconds,
+  required String memberAction,
+  required List<String> changedPeerIds,
+  required int delegationVersion,
+  required int delegationExpiresAtMs,
+  required String delegationSignature,
+}) {
+  final members = List<String>.from(memberPeerIds)..sort();
+  final changed = List<String>.from(changedPeerIds)..sort();
+  return Uint8List.fromList(
+    utf8.encode(
+      'v2|$id|$from|$groupId|$ownerPeerId|${members.join(',')}|$timestampMs|$ttlSeconds|$memberAction|${changed.join(',')}|$delegationVersion|$delegationExpiresAtMs|$delegationSignature',
+    ),
+  );
+}

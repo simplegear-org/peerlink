@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'package:peerlink/core/runtime/structured_diagnostic.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:peerlink/core/calls/call_control_reliable_payload.dart';
@@ -129,6 +131,244 @@ void main() {
 
   group('CallService', () {
     test(
+      'outgoing rejection and incoming local rejection export distinct reasons',
+      () async {
+        final lines = <String>[];
+        final logger = DiagnosticLogger(
+          console: (_) {},
+          file: lines.add,
+          enabled: (_) => true,
+        );
+        await logger.context().run(() async {
+          final signaling = _FakeSignalingService();
+          final service = CallService(
+            selfPeerId: 'SELF_CANARY',
+            signaling: signaling,
+            turnAllocator: null,
+          );
+          try {
+            final firstId = DateTime.now().microsecondsSinceEpoch.toString();
+            await service.startOutgoingCall('PEER_CANARY', callId: firstId);
+            await service.handleControlSignal(
+              SignalingMessage(
+                type: 'call_reject',
+                fromPeerId: 'PEER_CANARY',
+                toPeerId: 'SELF_CANARY',
+                data: {'callId': firstId},
+              ),
+            );
+            final outgoing = lines
+                .map((line) => jsonDecode(line) as Map)
+                .toList();
+            expect(
+              outgoing.any(
+                (r) => r['event_code'] == 'CALL_SIGNALING_COMPLETED',
+              ),
+              true,
+            );
+            expect(
+              outgoing.any(
+                (r) =>
+                    r['event_code'] == 'CALL_ENDED' &&
+                    r['reason_code'] == 'remote_rejected',
+              ),
+              true,
+            );
+            final firstOperation = outgoing.first['operation_id'];
+            lines.clear();
+            await service.presentIncomingCallFromPush(
+              peerId: 'PEER_CANARY',
+              callId: DateTime.now().microsecondsSinceEpoch.toString(),
+            );
+            await service.rejectIncomingCall();
+            final incoming = lines
+                .map((line) => jsonDecode(line) as Map)
+                .toList();
+            expect(
+              incoming.any(
+                (r) =>
+                    r['event_code'] == 'CALL_ENDED' &&
+                    r['reason_code'] == 'local_rejected',
+              ),
+              true,
+            );
+            expect(incoming.first['operation_id'], isNot(firstOperation));
+            expect(lines.join(), isNot(contains('CANARY')));
+          } finally {
+            await service.dispose();
+            await signaling.close();
+          }
+        });
+      },
+    );
+    testWidgets('preparation cannot renew the timestamp invite lifetime', (
+      tester,
+    ) async {
+      final signaling = _FakeSignalingService();
+      final terminal = <String>[];
+      final callId = DateTime.now()
+          .subtract(const Duration(seconds: 20))
+          .microsecondsSinceEpoch
+          .toString();
+      final service = CallService(
+        selfPeerId: 'self',
+        signaling: signaling,
+        turnAllocator: null,
+        onOutgoingCallEnded: ({required peerId, required callId}) async {
+          terminal.add(callId);
+        },
+      );
+      await service.startOutgoingCall('peer', callId: callId);
+      await tester.pump(const Duration(seconds: 11));
+      expect(terminal, [callId]);
+      await tester.pump(const Duration(seconds: 1));
+      await service.dispose();
+      await signaling.close();
+    });
+
+    testWidgets(
+      'unanswered timeout sends terminal push once without UI endCall',
+      (tester) async {
+        final signaling = _FakeSignalingService();
+        final terminal = <String>[];
+        final service = CallService(
+          selfPeerId: 'self',
+          signaling: signaling,
+          turnAllocator: null,
+          onOutgoingCallEnded: ({required peerId, required callId}) async {
+            terminal.add('$peerId/$callId');
+          },
+        );
+        await service.startOutgoingCall('peer', callId: 'unanswered');
+        await tester.pump(const Duration(seconds: 30));
+        expect(terminal, ['peer/unanswered']);
+        await tester.pump(const Duration(seconds: 1));
+        expect(service.state.isIdle, isTrue);
+        await service.endCall();
+        expect(terminal, hasLength(1));
+        await service.dispose();
+        await signaling.close();
+      },
+    );
+
+    test('expired reliable and push invites never publish ringing', () async {
+      final signaling = _FakeSignalingService();
+      final expired = <String>[];
+      final phases = <CallPhase>[];
+      final service = CallService(
+        selfPeerId: 'self',
+        signaling: signaling,
+        turnAllocator: null,
+        onExpiredIncomingCall: ({required peerId, required callId}) async {
+          expired.add('$peerId/$callId');
+        },
+      );
+      final subscription = service.stateStream.listen(
+        (state) => phases.add(state.phase),
+      );
+      final callId = DateTime.now()
+          .subtract(const Duration(seconds: 45))
+          .microsecondsSinceEpoch
+          .toString();
+      await service.handleReliableControlPayload(
+        fromPeerId: 'peer',
+        text: const CallControlReliablePayload().encode(
+          controlType: 'call_invite',
+          callId: callId,
+          data: {'mediaType': 'audio'},
+        ),
+      );
+      await service.presentIncomingCallFromPush(peerId: 'peer', callId: callId);
+      expect(expired, ['peer/$callId', 'peer/$callId']);
+      expect(service.state.isIdle, isTrue);
+      expect(phases, isEmpty);
+      await subscription.cancel();
+      await service.dispose();
+      await signaling.close();
+    });
+
+    test(
+      'persisted terminal guard rejects notification tap and signaling replay',
+      () async {
+        final signaling = _FakeSignalingService();
+        final service = CallService(
+          selfPeerId: 'self',
+          signaling: signaling,
+          turnAllocator: null,
+          isIncomingCallEnded: ({required peerId, required callId}) async =>
+              peerId == 'peer' && callId == 'ended-call',
+        );
+        addTearDown(signaling.close);
+        await service.presentIncomingCallFromPush(
+          peerId: 'peer',
+          callId: 'ended-call',
+        );
+        expect(service.state.isIdle, isTrue);
+        await service.handleControlSignal(
+          SignalingMessage(
+            fromPeerId: 'peer',
+            toPeerId: 'self',
+            type: 'call_invite',
+            data: {'callId': 'ended-call'},
+          ),
+        );
+        expect(service.state.isIdle, isTrue);
+        await service.presentIncomingCallFromPush(
+          peerId: 'peer',
+          callId: 'new-call',
+        );
+        expect(service.state.callId, 'new-call');
+        expect(service.state.isIncoming, isTrue);
+      },
+    );
+
+    test(
+      'persisted invite check reserves ordering before later call controls',
+      () async {
+        final signaling = _FakeSignalingService();
+        final check = Completer<bool>();
+        final service = CallService(
+          selfPeerId: 'self',
+          signaling: signaling,
+          turnAllocator: null,
+          isIncomingCallEnded: ({required peerId, required callId}) =>
+              check.future,
+        );
+        addTearDown(signaling.close);
+        final invite = service.handleControlSignal(
+          SignalingMessage(
+            type: 'call_invite',
+            fromPeerId: 'peer',
+            toPeerId: 'self',
+            data: {'callId': 'ordered-call'},
+          ),
+        );
+        var laterCompleted = false;
+        final later = service
+            .handleControlSignal(
+              SignalingMessage(
+                type: 'call_media_ready',
+                fromPeerId: 'peer',
+                toPeerId: 'self',
+                data: {'callId': 'ordered-call'},
+              ),
+            )
+            .then((_) => laterCompleted = true);
+        await Future<void>.delayed(Duration.zero);
+        final completedBeforeCheck = laterCompleted;
+        check.complete(false);
+        await Future.wait([invite, later]);
+        expect(
+          completedBeforeCheck,
+          isFalse,
+          reason:
+              'call controls must not overtake an invite waiting for persisted policy',
+        );
+        expect(service.state.callId, 'ordered-call');
+      },
+    );
+
+    test(
       'rejectIncomingCall does not block on disconnected signaling',
       () async {
         final signaling = _FakeSignalingService(
@@ -203,9 +443,13 @@ void main() {
           selfPeerId: 'self',
           signaling: signaling,
           turnAllocator: null,
+          outgoingInviteRetryInterval: const Duration(milliseconds: 10),
         );
 
-        addTearDown(signaling.close);
+        addTearDown(() async {
+          await service.dispose();
+          await signaling.close();
+        });
 
         await service.endCallFromRemotePush(peerId: 'peer-c', callId: 'call-c');
         expect(service.state.phase, CallPhase.idle);
@@ -508,9 +752,13 @@ void main() {
           selfPeerId: 'self',
           signaling: signaling,
           turnAllocator: null,
+          outgoingInviteRetryInterval: const Duration(milliseconds: 10),
         );
 
-        addTearDown(signaling.close);
+        addTearDown(() async {
+          await service.dispose();
+          await signaling.close();
+        });
 
         await service.startOutgoingCall('peer-retry', callId: 'call-retry');
 
@@ -519,12 +767,12 @@ void main() {
           hasLength(1),
         );
 
-        await Future<void>.delayed(const Duration(milliseconds: 4200));
+        await Future<void>.delayed(const Duration(milliseconds: 60));
 
-        expect(
-          signaling.sentSignals.where((signal) => signal.type == 'call_invite'),
-          hasLength(2),
-        );
+        final inviteCountBeforeReject = signaling.sentSignals
+            .where((signal) => signal.type == 'call_invite')
+            .length;
+        expect(inviteCountBeforeReject, greaterThanOrEqualTo(2));
 
         await service.handleControlSignal(
           SignalingMessage(
@@ -534,11 +782,15 @@ void main() {
             data: const <String, dynamic>{'callId': 'call-retry'},
           ),
         );
-        await Future<void>.delayed(const Duration(milliseconds: 4200));
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        final inviteCountAfterReject = signaling.sentSignals
+            .where((signal) => signal.type == 'call_invite')
+            .length;
+        await Future<void>.delayed(const Duration(milliseconds: 60));
 
         expect(
           signaling.sentSignals.where((signal) => signal.type == 'call_invite'),
-          hasLength(2),
+          hasLength(inviteCountAfterReject),
         );
       },
     );
@@ -602,6 +854,8 @@ void main() {
         selfPeerId: 'self',
         signaling: signaling,
         turnAllocator: null,
+        controlRetryInterval: const Duration(milliseconds: 10),
+        controlRetryMaxAttempts: 1,
       );
 
       addTearDown(() async {
@@ -620,7 +874,7 @@ void main() {
         hasLength(1),
       );
 
-      await Future<void>.delayed(const Duration(milliseconds: 3200));
+      await Future<void>.delayed(const Duration(milliseconds: 60));
 
       expect(
         signaling.sentSignals.where((signal) => signal.type == 'call_accept'),
@@ -635,7 +889,7 @@ void main() {
           data: const <String, dynamic>{'callId': 'call-accept'},
         ),
       );
-      await Future<void>.delayed(const Duration(milliseconds: 3200));
+      await Future<void>.delayed(const Duration(milliseconds: 60));
 
       expect(
         signaling.sentSignals.where((signal) => signal.type == 'call_accept'),
@@ -649,6 +903,8 @@ void main() {
         selfPeerId: 'self',
         signaling: signaling,
         turnAllocator: null,
+        controlRetryInterval: const Duration(milliseconds: 10),
+        controlRetryMaxAttempts: 1,
       );
 
       addTearDown(() async {
@@ -667,7 +923,7 @@ void main() {
         hasLength(1),
       );
 
-      await Future<void>.delayed(const Duration(milliseconds: 3200));
+      await Future<void>.delayed(const Duration(milliseconds: 60));
 
       expect(
         signaling.sentSignals.where((signal) => signal.type == 'call_reject'),
@@ -685,6 +941,8 @@ void main() {
           selfPeerId: 'self',
           signaling: signaling,
           turnAllocator: null,
+          controlRetryInterval: const Duration(milliseconds: 10),
+          controlRetryMaxAttempts: 1,
         );
         final reliableControls = <String>[];
         service.setReliableControlSender((peerId, text) async {
@@ -719,7 +977,7 @@ void main() {
         );
 
         signaling.setConnectionStatus(SignalingConnectionStatus.connected);
-        await Future<void>.delayed(const Duration(milliseconds: 3200));
+        await Future<void>.delayed(const Duration(milliseconds: 60));
 
         expect(
           signaling.sentSignals.where((signal) => signal.type == 'call_accept'),

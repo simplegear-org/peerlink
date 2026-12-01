@@ -29,12 +29,13 @@ class ServerAvailabilityPoller {
       <String, ServerAvailability>{};
   final Map<String, int> _failureCountByKey = <String, int>{};
   final Map<String, DateTime> _nextProbeAtByKey = <String, DateTime>{};
+  final Map<String, Future<void>> _probesByKey = <String, Future<void>>{};
   final StreamController<Map<String, ServerAvailability>> _controller =
       StreamController<Map<String, ServerAvailability>>.broadcast();
 
   Timer? _probeTimer;
-  Future<void>? _refreshFuture;
   bool _disposed = false;
+  bool _paused = false;
 
   ServerAvailabilityPoller({
     required this.providerKey,
@@ -79,14 +80,20 @@ class ServerAvailabilityPoller {
         .map((item) => item.trim())
         .where((item) => item.isNotEmpty)
         .toSet();
+    final keysChanged =
+        _availabilityByKey.keys.any((key) => !activeKeys.contains(key)) ||
+        activeKeys.any((key) => !_availabilityByKey.containsKey(key));
     _availabilityByKey.removeWhere((key, _) => !activeKeys.contains(key));
     _failureCountByKey.removeWhere((key, _) => !activeKeys.contains(key));
     _nextProbeAtByKey.removeWhere((key, _) => !activeKeys.contains(key));
+    _probesByKey.removeWhere((key, _) => !activeKeys.contains(key));
     for (final key in activeKeys) {
       _availabilityByKey.putIfAbsent(key, () => _seedAvailability(key));
       _nextProbeAtByKey.putIfAbsent(key, DateTime.now);
     }
-    _emit();
+    if (keysChanged) {
+      _emit();
+    }
     _scheduleNextProbe();
   }
 
@@ -95,12 +102,36 @@ class ServerAvailabilityPoller {
     _scheduleNextProbe();
   }
 
+  /// Stops scheduled probes while the foreground runtime is not interactive.
+  /// A running probe is allowed to finish; callers must not start another one.
+  void pause() {
+    if (_disposed || _paused) {
+      return;
+    }
+    _paused = true;
+    _probeTimer?.cancel();
+    _probeTimer = null;
+  }
+
+  /// Restores scheduling without immediately creating a competing probe.
+  /// The lifecycle owner performs the explicit, single-flight recovery probe.
+  void resume() {
+    if (_disposed || !_paused) {
+      return;
+    }
+    _paused = false;
+    _scheduleNextProbe();
+  }
+
   Future<void> refreshAvailability() {
     return _refresh(force: true);
   }
 
-  Future<void> refreshAvailabilityFor(List<String> selectedKeys) {
-    return _refresh(force: false, onlyKeys: selectedKeys);
+  Future<void> refreshAvailabilityFor(
+    List<String> selectedKeys, {
+    bool force = false,
+  }) {
+    return _refresh(force: force, onlyKeys: selectedKeys);
   }
 
   Future<void> runScheduledRefresh() {
@@ -110,98 +141,65 @@ class ServerAvailabilityPoller {
   void dispose() {
     _disposed = true;
     _probeTimer?.cancel();
+    _probesByKey.clear();
     _controller.close();
   }
 
-  Future<void> _refresh({required bool force, List<String>? onlyKeys}) {
-    final inFlight = _refreshFuture;
-    if (inFlight != null) {
-      return inFlight;
-    }
-    final future = _refreshImpl(force: force, onlyKeys: onlyKeys);
-    _refreshFuture = future;
-    return future.whenComplete(() {
-      if (identical(_refreshFuture, future)) {
-        _refreshFuture = null;
-      }
-    });
-  }
-
-  Future<void> _refreshImpl({
-    required bool force,
-    List<String>? onlyKeys,
-  }) async {
-    if (_disposed) {
+  Future<void> _refresh({required bool force, List<String>? onlyKeys}) async {
+    if (_disposed || _paused) {
       return;
     }
 
     syncKeys();
-    final allKeys = _serverKeysProvider()
-        .map((item) => item.trim())
-        .where((item) => item.isNotEmpty)
-        .toList(growable: false);
-    if (allKeys.isEmpty) {
-      _availabilityByKey.clear();
-      _emit();
-      _scheduleNextProbe();
-      return;
-    }
-
     final selected = onlyKeys == null
-        ? allKeys
+        ? _availabilityByKey.keys.toList(growable: false)
         : onlyKeys
               .map((item) => item.trim())
-              .where((item) => item.isNotEmpty && allKeys.contains(item))
-              .toList(growable: false);
-    if (selected.isEmpty) {
-      _scheduleNextProbe();
-      return;
-    }
-
+              .where(_availabilityByKey.containsKey)
+              .toSet();
     final now = DateTime.now();
-    final dueKeys = <String>[];
+    final probes = <Future<void>>[];
     for (final key in selected) {
-      if (force || _isProbeDue(key, now)) {
-        dueKeys.add(key);
+      final active = _probesByKey[key];
+      if (active != null) {
+        if (force || onlyKeys != null) probes.add(active);
+      } else if (force || _isProbeDue(key, now)) {
+        probes.add(_startProbe(key));
       }
-    }
-    if (dueKeys.isEmpty) {
-      _scheduleNextProbe();
-      return;
-    }
-
-    final results = await Future.wait(
-      dueKeys.map((key) async => MapEntry(key, await _probeSafely(key))),
-    );
-    if (_disposed) {
-      return;
-    }
-
-    var changed = false;
-    for (final result in results) {
-      final key = result.key;
-      final availability = result.value;
-      final previous = _availabilityByKey[key];
-      _availabilityByKey[key] = availability;
-      _markNextProbe(key, availability, now);
-      if (!_sameAvailability(previous, availability)) {
-        changed = true;
-      }
-    }
-
-    if (changed) {
-      _emit();
     }
     _scheduleNextProbe();
+    await Future.wait(probes);
+  }
+
+  Future<void> _startProbe(String key) {
+    late final Future<void> probe;
+    probe = _probeSafely(key)
+        .then((availability) {
+          // Configuration can remove and re-add this address during a probe.
+          if (_paused || !identical(_probesByKey[key], probe)) return;
+          final previous = _availabilityByKey[key];
+          _availabilityByKey[key] = availability;
+          _markNextProbe(key, availability, DateTime.now());
+          if (!_sameAvailability(previous, availability)) {
+            _emit();
+          }
+        })
+        .whenComplete(() {
+          if (!identical(_probesByKey[key], probe)) return;
+          _probesByKey.remove(key);
+          _scheduleNextProbe();
+        });
+    _probesByKey[key] = probe;
+    return probe;
   }
 
   Future<ServerAvailability> _probeSafely(String key) async {
     try {
       return await _probe(key);
     } catch (error) {
-      _log('probe failed provider=$providerKey key=$key error=$error');
+      _log('probe failed provider=$providerKey kind=${error.runtimeType}');
       return ServerAvailability.unavailable(
-        error: error.toString(),
+        error: 'ошибка проверки',
         checkedAt: DateTime.now(),
       );
     }
@@ -243,7 +241,7 @@ class ServerAvailabilityPoller {
 
   void _scheduleNextProbe() {
     _probeTimer?.cancel();
-    if (_disposed) {
+    if (_disposed || _paused) {
       return;
     }
     final keys = _serverKeysProvider()
@@ -257,6 +255,7 @@ class ServerAvailabilityPoller {
     final now = DateTime.now();
     DateTime? earliest;
     for (final key in keys) {
+      if (_probesByKey.containsKey(key)) continue;
       final next = _nextProbeAtByKey[key] ?? now;
       if (earliest == null || next.isBefore(earliest)) {
         earliest = next;
@@ -277,9 +276,10 @@ class ServerAvailabilityPoller {
     if (identical(left, right)) {
       return true;
     }
-    return left?.isAvailable == right?.isAvailable &&
-        left?.error == right?.error &&
-        left?.checkedAt == right?.checkedAt;
+    // `checkedAt` changes on every successful probe. Keep the fresh snapshot
+    // for diagnostics, but do not wake every settings listener unless the
+    // user-visible availability state has changed.
+    return left?.isAvailable == right?.isAvailable;
   }
 
   void _emit() {

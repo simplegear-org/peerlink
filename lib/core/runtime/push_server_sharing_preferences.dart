@@ -14,17 +14,17 @@ class PushServerSharingPreferences {
 
   const PushServerSharingPreferences._();
 
-  static bool shareOutgoingServers(SecureStorageBox settings) {
+  static bool shareOutgoingServers(ApplicationStateBox settings) {
     return settings.get(shareOutgoingServersKey) != false;
   }
 
-  static bool receiveIncomingServers(SecureStorageBox settings) {
+  static bool receiveIncomingServers(ApplicationStateBox settings) {
     return shareOutgoingServers(settings) &&
         settings.get(receiveIncomingServersKey) != false;
   }
 
   static Future<void> setShareOutgoingServers(
-    SecureStorageBox settings,
+    ApplicationStateBox settings,
     bool value,
   ) async {
     await settings.put(shareOutgoingServersKey, value);
@@ -34,7 +34,7 @@ class PushServerSharingPreferences {
   }
 
   static Future<void> setReceiveIncomingServers(
-    SecureStorageBox settings,
+    ApplicationStateBox settings,
     bool value,
   ) async {
     if (!shareOutgoingServers(settings)) {

@@ -5,11 +5,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:typed_data';
+import 'package:peerlink/core/security/group_key_delivery.dart';
+import 'package:peerlink/core/runtime/app_file_logger.dart';
+import 'package:peerlink/core/runtime/structured_diagnostic.dart';
 
 import 'package:peerlink/core/messaging/chat_service.dart';
 import 'package:peerlink/features/chat/application/chat_controller_models.dart';
 import 'package:peerlink/features/chat/application/chat_group_crypto_coordinator.dart';
 import 'package:peerlink/features/chat/application/chat_group_inbound_coordinator.dart';
+import 'package:peerlink/features/chat/application/chat_group_flow_service.dart'
+    show ChatGroupFlowService, GroupKeyRepairException;
 import 'package:peerlink/features/chat/application/chat_group_outbound_coordinator.dart';
 import 'package:peerlink/features/chat/application/chat_group_service.dart';
 import 'package:peerlink/features/chat/application/chat_history_api.dart';
@@ -18,6 +23,9 @@ import 'package:peerlink/features/chat/application/chat_cleanup_coordinator.dart
 import 'package:peerlink/features/chat/domain/chat.dart';
 
 abstract interface class ChatGroupsApi {
+  Future<KeyDeliveryProgress> deliveryProgress(String groupId);
+  Future<void> rotateCurrentKey(String groupId);
+  Future<void> drainKeyAcknowledgements(DateTime deadline);
   Future<Chat> createGroupChat({
     required String name,
     required List<String> memberPeerIds,
@@ -32,6 +40,11 @@ abstract interface class ChatGroupsApi {
   Future<void> removeGroupParticipants({
     required String groupId,
     required List<String> participantPeerIds,
+  });
+
+  Future<void> setGroupAdministrators({
+    required String groupId,
+    required List<String> administratorPeerIds,
   });
 
   Future<void> renameGroupChat({
@@ -116,6 +129,53 @@ abstract interface class ChatGroupsApi {
 }
 
 class ChatControllerGroupsApi implements ChatGroupsApi {
+  @override
+  Future<void> drainKeyAcknowledgements(DateTime deadline) =>
+      _groupInboundCoordinator.drainAcknowledgements(deadline);
+
+  @override
+  Future<KeyDeliveryProgress> deliveryProgress(String groupId) =>
+      AppFileLogger.context.child().trace(
+        DiagnosticEventCode.groupKeyRecovery,
+        DiagnosticComponent.chat,
+        DiagnosticStage.validation,
+        () async {
+          final before = await _currentModeratorGroup(groupId);
+          final progress = await _groupCryptoCoordinator.deliveryProgress(
+            before,
+          );
+          final after = await _currentModeratorGroup(groupId);
+          if (!ChatGroupFlowService.sameAuthority(
+            ChatGroupFlowService.rotationAuthority(before),
+            ChatGroupFlowService.rotationAuthority(after),
+          )) {
+            throw const GroupKeyRepairException(
+              DiagnosticReason.groupKeyRepairMembershipChanged,
+            );
+          }
+          return progress;
+        },
+        checkpoint: DiagnosticCheckpoint.groupKeyDeliveryProjection,
+      );
+
+  @override
+  Future<void> rotateCurrentKey(String groupId) async {
+    final chat = await _currentModeratorGroup(groupId);
+    await rotateGroupKey(chat, recipients: chat.memberPeerIds);
+    _notifyMessageUpdated(groupId);
+  }
+
+  Future<Chat> _currentModeratorGroup(String groupId) async {
+    final current = await _summaryService.readCurrentGroupAuthority(groupId);
+    final local = _summaryService.localPeerIdProvider?.call() ?? '';
+    if (current == null ||
+        !current.canManageParticipants(local) ||
+        _chats[groupId]?.canManageParticipants(local) != true) {
+      throw const GroupKeyRepairException(DiagnosticReason.permissionDenied);
+    }
+    return current;
+  }
+
   const ChatControllerGroupsApi({
     required ChatGroupService groupService,
     required ChatGroupCryptoCoordinator groupCryptoCoordinator,
@@ -195,6 +255,18 @@ class ChatControllerGroupsApi implements ChatGroupsApi {
       notifyMessageUpdated: _notifyMessageUpdated,
     );
   }
+
+  @override
+  Future<void> setGroupAdministrators({
+    required String groupId,
+    required List<String> administratorPeerIds,
+  }) => _groupService.setGroupAdministrators(
+    groupId: groupId,
+    administratorPeerIds: administratorPeerIds,
+    chats: _chats,
+    persistChatSummary: _persistChatSummary,
+    notifyMessageUpdated: _notifyMessageUpdated,
+  );
 
   @override
   Future<void> renameGroupChat({

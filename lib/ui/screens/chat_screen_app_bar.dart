@@ -17,9 +17,11 @@ import 'chat_screen_actions.dart';
 
 class ChatScreenAppBar extends StatelessWidget implements PreferredSizeWidget {
   final Chat chat;
+  final String displayName;
   final AvatarService avatarService;
   final bool isGroupChat;
   final bool isGroupOwner;
+  final bool canManageParticipants;
   final bool canAddChatContact;
   final bool isBlocked;
   final String subtitle;
@@ -27,6 +29,7 @@ class ChatScreenAppBar extends StatelessWidget implements PreferredSizeWidget {
   final VoidCallback? onCallPressed;
   final Future<void> Function(String peerId) onAddContactPressed;
   final Future<void> Function() onAddParticipantsPressed;
+  final Future<void> Function() onAdministratorsPressed;
   final Future<void> Function() onRemoveParticipantsPressed;
   final Future<void> Function() onRenameGroupPressed;
   final Future<void> Function() onSetAvatarPressed;
@@ -38,9 +41,11 @@ class ChatScreenAppBar extends StatelessWidget implements PreferredSizeWidget {
   const ChatScreenAppBar({
     super.key,
     required this.chat,
+    required this.displayName,
     required this.avatarService,
     required this.isGroupChat,
     required this.isGroupOwner,
+    required this.canManageParticipants,
     required this.canAddChatContact,
     required this.isBlocked,
     required this.subtitle,
@@ -48,6 +53,7 @@ class ChatScreenAppBar extends StatelessWidget implements PreferredSizeWidget {
     required this.onCallPressed,
     required this.onAddContactPressed,
     required this.onAddParticipantsPressed,
+    required this.onAdministratorsPressed,
     required this.onRemoveParticipantsPressed,
     required this.onRenameGroupPressed,
     required this.onSetAvatarPressed,
@@ -73,7 +79,7 @@ class ChatScreenAppBar extends StatelessWidget implements PreferredSizeWidget {
           children: [
             PeerAvatar(
               peerId: chat.peerId,
-              displayName: chat.name,
+              displayName: displayName,
               avatarService: avatarService,
               imagePath: isGroupChat ? chat.avatarPath : null,
               size: 34,
@@ -84,7 +90,7 @@ class ChatScreenAppBar extends StatelessWidget implements PreferredSizeWidget {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(chat.name),
+                  Text(displayName),
                   Text(
                     subtitle,
                     style: theme.textTheme.labelMedium?.copyWith(
@@ -112,6 +118,9 @@ class ChatScreenAppBar extends StatelessWidget implements PreferredSizeWidget {
                 break;
               case ChatMenuAction.addParticipants:
                 unawaited(onAddParticipantsPressed());
+                break;
+              case ChatMenuAction.administrators:
+                unawaited(onAdministratorsPressed());
                 break;
               case ChatMenuAction.removeParticipants:
                 unawaited(onRemoveParticipantsPressed());
@@ -144,10 +153,15 @@ class ChatScreenAppBar extends StatelessWidget implements PreferredSizeWidget {
               ),
             if (isGroupOwner)
               PopupMenuItem(
+                value: ChatMenuAction.administrators,
+                child: Text(strings.administrators),
+              ),
+            if (canManageParticipants)
+              PopupMenuItem(
                 value: ChatMenuAction.addParticipants,
                 child: Text(strings.addParticipants),
               ),
-            if (isGroupOwner)
+            if (canManageParticipants)
               PopupMenuItem(
                 value: ChatMenuAction.removeParticipants,
                 child: Text(strings.removeParticipants),

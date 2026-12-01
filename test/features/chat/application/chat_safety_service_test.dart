@@ -1,10 +1,8 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:peerlink/core/runtime/storage_service.dart';
-import 'package:peerlink/core/runtime/secure_storage_wrapper.dart';
 import 'package:peerlink/core/runtime/peer_access_control_service.dart';
 import 'package:peerlink/core/runtime/moderation_report_service.dart';
 import 'package:peerlink/core/runtime/moderation_report_models.dart';
@@ -31,6 +29,41 @@ void main() {
     await directory.delete(recursive: true);
   });
 
+  test(
+    'chat preview prefers earliest visible unread and falls back after read',
+    () async {
+      final safety = ChatSafetyService(
+        accessControl: access,
+        reports: ModerationReportService(
+          settingsBox: storage.getSettings(),
+          localPeerId: () => 'me',
+        ),
+        chats: () => const <Chat>[],
+        notifyMessageUpdated: (_) {},
+        syncPushPolicy: (_) async {},
+        log: (_) {},
+      );
+      final chat = Chat(peerId: 'direct', name: 'Direct', unreadCount: 2);
+      Message msg(String id, int day, {bool read = false}) => Message(
+        id: id,
+        peerId: chat.peerId,
+        text: id,
+        incoming: true,
+        isRead: read,
+        timestamp: DateTime.utc(2026, 11, day),
+      );
+      final first = msg('first', 1);
+      final last = msg('last', 2);
+      chat.messages = [last, first];
+      expect(safety.visiblePreview(chat), first);
+      first.isRead = true;
+      chat.unreadCount = 1;
+      expect(safety.visiblePreview(chat), last);
+      last.isRead = true;
+      chat.unreadCount = 0;
+      expect(safety.visiblePreview(chat), first);
+    },
+  );
   test(
     'block hides immediately before network, preserves queue on failure and retries after restart',
     () async {
@@ -87,13 +120,6 @@ void main() {
       await StorageService.resetForTesting();
       storage = StorageService();
       await storage.initForTesting(rootDirectory: directory);
-      // initForTesting creates empty boxes; restore the persisted settings snapshot.
-      final saved =
-          jsonDecode((await SecureStorageWrapper.read('peerlink.settings'))!)
-              as Map;
-      for (final entry in saved.entries) {
-        await storage.getSettings().put(entry.key as String, entry.value);
-      }
       expect(
         PeerAccessControlService.forStorage(storage).isBlocked('bad'),
         isTrue,

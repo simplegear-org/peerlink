@@ -7,6 +7,7 @@
 package org.simplegear.peerlinkapp
 
 import android.content.Context
+import org.simplegear.peerlink_storage_protection.ProtectedPreferences
 
 /** Small native cache used before the Flutter engine is running for a call. */
 object PeerlinkCallerNames {
@@ -19,15 +20,20 @@ object PeerlinkCallerNames {
             val name = rawName?.toString()?.trim().orEmpty()
             if (peerId.isEmpty() || name.isEmpty() || name == peerId) null else peerId to name
         }.toMap()
-        context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        ProtectedPreferences.open(context, prefsName)
             .edit()
             .putStringSet(namesKey, names.map { "${it.key}\u0000${it.value}" }.toSet())
             .apply()
     }
 
     fun resolve(context: Context, peerId: String): String? {
-        val entries = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-            .getStringSet(namesKey, emptySet()).orEmpty()
+        val entries = try {
+            ProtectedPreferences.open(context, prefsName)
+                .getStringSet(namesKey, emptySet()).orEmpty()
+        } catch (_: RuntimeException) {
+            android.util.Log.w("PeerLinkNames", "Native caller names unavailable")
+            return null
+        }
         return entries.firstNotNullOfOrNull { entry ->
             val separator = entry.indexOf('\u0000')
             if (separator <= 0 || entry.substring(0, separator) != peerId) null

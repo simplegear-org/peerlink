@@ -10,6 +10,8 @@ abstract interface class ChatHistoryApi {
   Future<void> initializeGroupKeys();
 
   Future<void> loadChats();
+  Future<void> reconcileExternalSummaries({String? groupId});
+  void setExternalReadsAllowed(bool allowed);
 
   Future<void> ensureChatLoaded(String peerId);
 
@@ -38,6 +40,14 @@ final class ChatControllerHistoryApi implements ChatHistoryApi {
 
   @override
   Future<void> loadChats() => _coordinator.loadChats();
+
+  @override
+  Future<void> reconcileExternalSummaries({String? groupId}) =>
+      _coordinator.reconcileExternalSummaries(groupId: groupId);
+
+  @override
+  void setExternalReadsAllowed(bool allowed) =>
+      _coordinator.setExternalReadsAllowed(allowed);
 
   @override
   Future<void> ensureChatLoaded(String peerId) =>

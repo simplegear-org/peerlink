@@ -312,7 +312,7 @@ class ChatIncomingMediaRestoreCoordinator {
       '[chat_media] restore-route scope=$scope peerId=$peerId '
       'groupId=${scope == 'group' ? peerId : '-'} messageId=$messageId '
       'blobId=$blobId transferId=${message.transferId ?? '-'} '
-      'fileName=${message.fileName ?? '-'} '
+      'metadata=redacted '
       'bytes=${message.fileSizeBytes ?? 0} '
       'localFilePath=${message.localFilePath ?? '-'} '
       'transferStatus=${message.transferStatus ?? '-'}',
@@ -326,7 +326,7 @@ class ChatIncomingMediaRestoreCoordinator {
       'peerId=${message.peerId} groupId=${isGroup ? message.peerId : '-'} '
       'messageId=${message.id} blobId=- '
       'transferId=${message.transferId ?? '-'} '
-      'fileName=${message.fileName ?? '-'} '
+      'metadata=redacted '
       'localFilePath=${message.localFilePath ?? '-'} '
       'transferStatus=${message.transferStatus ?? '-'} '
       'exception=invalid-transfer-id',

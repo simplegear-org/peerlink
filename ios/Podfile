@@ -37,7 +37,6 @@ target 'Runner' do
   pod 'FirebaseCoreInternal', :modular_headers => true
   pod 'FirebaseMessaging', :modular_headers => true
   pod 'SDWebImage', :modular_headers => true
-  pod 'sqlite3', :modular_headers => true
 
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
   target 'RunnerTests' do

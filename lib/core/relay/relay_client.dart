@@ -21,7 +21,9 @@ abstract class RelayClient {
     List<String> preferredServers = const <String>[],
   });
   Future<RelayWriteReceipt> storeGroup(RelayGroupEnvelope envelope);
-  Future<void> updateGroupMembers(RelayGroupMembersUpdateEnvelope envelope);
+  Future<RelayWriteReceipt> updateGroupMembers(
+    RelayGroupMembersUpdateEnvelope envelope,
+  );
   Future<void> registerPushToken({
     required String peerId,
     required String token,

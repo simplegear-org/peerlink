@@ -1,0 +1,4 @@
+#include "Foundation.xcconfig"
+#include "../ProductionRuntime.xcconfig"
+NSE_FRAMEWORK_LAYOUT = container
+OTHER_SWIFT_FLAGS = $(inherited) -DPEERLINK_NSE_CONTAINER_FRAMEWORKS

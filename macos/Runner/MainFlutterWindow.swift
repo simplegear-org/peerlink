@@ -15,6 +15,7 @@ class MainFlutterWindow: NSWindow {
     self.setFrame(windowFrame, display: true)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+    MediaThumbnailChannel.shared.configure(rootViewController: flutterViewController)
     DeepLinkChannel.shared.configure(rootViewController: flutterViewController)
 
     super.awakeFromNib()

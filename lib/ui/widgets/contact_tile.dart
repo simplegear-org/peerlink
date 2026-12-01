@@ -12,6 +12,7 @@ import 'swipe_delete_tile.dart';
 
 class ContactTile extends StatelessWidget {
   final Contact contact;
+  final String displayName;
   final Future<bool> Function() onDeleteRequested;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
@@ -22,6 +23,7 @@ class ContactTile extends StatelessWidget {
   const ContactTile({
     super.key,
     required this.contact,
+    required this.displayName,
     required this.onDeleteRequested,
     required this.onTap,
     required this.status,
@@ -33,9 +35,6 @@ class ContactTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final displayName = contact.name.trim().isNotEmpty
-        ? contact.name.trim()
-        : contact.shortId();
 
     return SwipeDeleteTile(
       borderRadius: BorderRadius.circular(CompactCardTileStyles.tileRadius),

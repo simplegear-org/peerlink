@@ -43,7 +43,23 @@ class ChatDirectLifecycleService {
   })
   _setStatus;
 
+  String _validatedPeerId(String peerId) {
+    peerId = peerId.trim();
+    if (peerId.isEmpty) throw ArgumentError('Direct peer ID is empty');
+    if (!Chat.isGroupLikePeerId(peerId) && _chats[peerId]?.isGroup != true) {
+      final localPeerId = _facade.peerId.trim();
+      if (localPeerId.isEmpty) {
+        throw StateError('Local peer identity is not ready');
+      }
+      if (peerId == localPeerId) {
+        throw ArgumentError('Self-direct chat is forbidden');
+      }
+    }
+    return peerId;
+  }
+
   Chat ensureChat(String peerId, {String? fallbackName}) {
+    peerId = _validatedPeerId(peerId);
     final chat = _chats.putIfAbsent(
       peerId,
       () => Chat(
@@ -68,24 +84,25 @@ class ChatDirectLifecycleService {
   Future<Chat> createDirectChat({required String peerId, String? name}) async {
     final chat = ensureChat(peerId, fallbackName: name);
     if (chat.isGroup || Chat.isGroupLikePeerId(chat.peerId)) {
-      _notifyMessageUpdated(peerId);
+      _notifyMessageUpdated(chat.peerId);
       return chat;
     }
     chat.isGroup = false;
     chat.memberPeerIds = const <String>[];
     chat.ownerPeerId = null;
     await _persistChatSummary(chat);
-    _notifyMessageUpdated(peerId);
+    _notifyMessageUpdated(chat.peerId);
     return chat;
   }
 
   Chat openChat(String peerId, String name) {
     final chat = ensureChat(peerId, fallbackName: name);
-    _schedulePersistChatSummary(peerId);
+    _schedulePersistChatSummary(chat.peerId);
     return chat;
   }
 
   Future<void> connect(String peerId) async {
+    peerId = _validatedPeerId(peerId);
     _setStatus(peerId, ChatConnectionStatus.connecting);
     if (_facade.peerId.compareTo(peerId) >= 0) {
       return;

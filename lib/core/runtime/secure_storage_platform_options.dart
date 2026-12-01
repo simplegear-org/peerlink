@@ -16,6 +16,7 @@ const peerLinkMacOSStorageOptions = MacOsOptions(
 );
 
 const peerLinkSecureStorage = FlutterSecureStorage(
+  aOptions: AndroidOptions(resetOnError: false),
   iOptions: peerLinkIOSStorageOptions,
   mOptions: peerLinkMacOSStorageOptions,
 );

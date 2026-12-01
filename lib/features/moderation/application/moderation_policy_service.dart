@@ -164,7 +164,7 @@ class ModerationPolicyService implements ModerationStatusApi {
   );
   static const _signedStatusSchema = 'peerlink_moderation_status_v1';
 
-  final SecureStorageBox settingsBox;
+  final ApplicationStateBox settingsBox;
   final String trustedSigningPublicKey;
   final Ed25519 _ed25519;
 

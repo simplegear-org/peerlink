@@ -7,7 +7,7 @@
 import 'dart:convert';
 
 import 'package:peerlink/core/messaging/chat_service.dart';
-import 'package:peerlink/features/chat/application/chat_runtime_api.dart';
+import 'package:peerlink/features/chat/application/chat_inbound_ports.dart';
 import 'package:peerlink/core/runtime/account_membership_update_payload.dart';
 import 'package:peerlink/core/runtime/account_pairing_payload.dart';
 import 'package:peerlink/core/runtime/app_file_logger.dart';
@@ -15,13 +15,13 @@ import 'package:peerlink/core/runtime/storage_service.dart';
 
 class ChatAccountInboundHandler {
   const ChatAccountInboundHandler({
-    required ChatRuntimeApi facade,
-    required SecureStorageBox settingsBox,
+    required InboundAccountPort facade,
+    required ApplicationStateBox settingsBox,
   }) : _facade = facade,
        _settingsBox = settingsBox;
 
-  final ChatRuntimeApi _facade;
-  final SecureStorageBox _settingsBox;
+  final InboundAccountPort _facade;
+  final ApplicationStateBox _settingsBox;
 
   Future<void> handlePairRequest(
     ChatMessage msg,

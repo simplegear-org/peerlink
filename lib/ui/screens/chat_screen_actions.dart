@@ -4,7 +4,9 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import 'package:file_picker/file_picker.dart';
+import '../../features/media/application/media_picker_access.dart';
+import '../widgets/local_media_scope.dart';
+import 'avatar_image_decoder.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -35,6 +37,7 @@ enum ChatAttachAction { gallery, paste }
 enum ChatMenuAction {
   addContact,
   addParticipants,
+  administrators,
   removeParticipants,
   renameGroup,
   setAvatar,
@@ -188,14 +191,19 @@ class ChatScreenActions {
     if (!context.mounted) {
       return;
     }
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(context.strings.contactAdded(name))));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          context.strings.contactAdded(controller.peerDisplayName(peerId)),
+        ),
+      ),
+    );
   }
 
   Future<ChatForwardTarget?> showForwardTargetSheet({
     required BuildContext context,
     required List<ChatForwardTarget> targets,
+    required String Function(String peerId) displayNameFor,
   }) {
     return showModalBottomSheet<ChatForwardTarget>(
       context: context,
@@ -234,7 +242,9 @@ class ChatScreenActions {
                             ),
                           ),
                           title: Text(
-                            target.name,
+                            target.isGroup
+                                ? target.name
+                                : displayNameFor(target.peerId),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -321,7 +331,9 @@ class ChatScreenActions {
                           return CheckboxListTile(
                             value: selected,
                             controlAffinity: ListTileControlAffinity.leading,
-                            title: Text(contact.name),
+                            title: Text(
+                              controller.peerDisplayName(contact.peerId),
+                            ),
                             subtitle: Text(contact.shortId()),
                             onChanged: (value) {
                               setLocalState(() {
@@ -434,8 +446,7 @@ class ChatScreenActions {
   }) async {
     final removablePeerIds = chat.memberPeerIds
         .where(
-          (peerId) =>
-              peerId != controller.localPeerId && peerId != chat.ownerPeerId,
+          (peerId) => chat.canRemoveParticipant(controller.localPeerId, peerId),
         )
         .toList(growable: false);
     if (removablePeerIds.isEmpty) {
@@ -480,9 +491,7 @@ class ChatScreenActions {
                         itemCount: removablePeerIds.length,
                         itemBuilder: (context, index) {
                           final peerId = removablePeerIds[index];
-                          final name =
-                              controller.contactNameForPeer(peerId) ??
-                              shortPeerId(peerId);
+                          final name = controller.peerDisplayName(peerId);
                           final checked = selected.contains(peerId);
                           return CheckboxListTile(
                             value: checked,
@@ -556,7 +565,20 @@ class ChatScreenActions {
     required String selectedFileNameFallback,
     required VoidCallback refresh,
   }) async {
-    final files = await FilePicker.pickFiles(type: FileType.image);
+    final List<PickedMediaFile> files;
+    try {
+      files = await LocalMediaScope.pickerOf(context).pickMedia(
+        kind: MediaPickerKind.image,
+        maxBytes: AvatarImageDecoder.maxSourceBytes,
+      );
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(context.strings.imageLoadError)));
+      }
+      return;
+    }
     if (!context.mounted || files.isEmpty) {
       return;
     }

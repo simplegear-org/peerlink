@@ -8,6 +8,8 @@
 ///
 /// Non-numeric and legacy IDs remain valid because their age cannot be proved.
 class CallInviteFreshnessPolicy {
+  /// Same window as the caller's unanswered-call timeout. Retry never renews it.
+  static const ringingWindow = Duration(seconds: 30);
   const CallInviteFreshnessPolicy({
     required Duration maxAge,
     DateTime Function()? now,
@@ -17,14 +19,19 @@ class CallInviteFreshnessPolicy {
   final Duration _maxAge;
   final DateTime Function() _now;
 
-  bool isExpired(String callId) {
+  bool isExpired(String callId) => remaining(callId) == Duration.zero;
+
+  Duration remaining(String callId) {
     final normalizedCallId = callId.trim();
     final timestampUs = int.tryParse(normalizedCallId);
     // PeerLink IDs use DateTime.microsecondsSinceEpoch (16 digits today).
     if (timestampUs == null || normalizedCallId.length < 14) {
-      return false;
+      return _maxAge;
     }
     final createdAt = DateTime.fromMicrosecondsSinceEpoch(timestampUs);
-    return _now().difference(createdAt) > _maxAge;
+    final age = _now().difference(createdAt);
+    if (age.isNegative) return _maxAge;
+    final left = _maxAge - age;
+    return left.isNegative ? Duration.zero : left;
   }
 }

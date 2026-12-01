@@ -6,24 +6,44 @@
 
 import 'dart:typed_data';
 
-import 'package:file_picker/file_picker.dart';
+import '../../features/media/application/media_picker_access.dart';
+import '../widgets/local_media_scope.dart';
 import 'package:flutter/material.dart';
 
 import '../../features/profile/application/avatar_service.dart';
 import '../localization/app_strings.dart';
 import 'avatar_capture_screen.dart';
 import 'avatar_crop_screen.dart';
+import 'avatar_image_decoder.dart';
 
 class SettingsScreenAvatarActions {
   final AvatarService avatarService;
   final bool Function() isMounted;
 
-  const SettingsScreenAvatarActions({
+  bool _busy = false;
+
+  SettingsScreenAvatarActions({
     required this.avatarService,
     required this.isMounted,
   });
 
   Future<void> showAvatarActions(BuildContext context) async {
+    if (_busy) return;
+    _busy = true;
+    try {
+      await _showAvatarActions(context);
+    } catch (_) {
+      if (isMounted() && context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(context.strings.imageLoadError)));
+      }
+    } finally {
+      _busy = false;
+    }
+  }
+
+  Future<void> _showAvatarActions(BuildContext context) async {
     final hasAvatar = (avatarService.localAvatarPath ?? '').isNotEmpty;
     final action = await showModalBottomSheet<String>(
       context: context,
@@ -89,39 +109,40 @@ class SettingsScreenAvatarActions {
     if (!context.mounted) {
       return;
     }
-    await _processAvatarBytes(context, rawBytes, mimeType: 'image/png');
+    await _processAvatarBytes(context, rawBytes);
   }
 
   Future<void> _pickAvatarFromGallery(BuildContext context) async {
-    final files = await FilePicker.pickFiles(type: FileType.image);
+    final files = await LocalMediaScope.pickerOf(context).pickMedia(
+      kind: MediaPickerKind.image,
+      maxBytes: AvatarImageDecoder.maxSourceBytes,
+    );
     if (!isMounted() || files.isEmpty) {
       return;
     }
     final selected = files.first;
-    Uint8List? bytes;
-    try {
-      bytes = await selected.readAsBytes();
-    } catch (_) {
-      bytes = null;
+    final sourceLength = await selected.length();
+    if (sourceLength > AvatarImageDecoder.maxSourceBytes) {
+      throw const FormatException('Avatar source exceeds image limits');
     }
-    if (!isMounted() || bytes == null || bytes.isEmpty) {
+    final bytes = await selected.readAsBytes();
+    if (!isMounted() || bytes.isEmpty) {
       return;
     }
     if (!context.mounted) {
       return;
     }
-    await _processAvatarBytes(
-      context,
-      bytes,
-      mimeType: _mimeTypeForPath(selected.name),
-    );
+    await _processAvatarBytes(context, bytes);
   }
 
   Future<void> _processAvatarBytes(
     BuildContext context,
-    Uint8List sourceBytes, {
-    required String mimeType,
-  }) async {
+    Uint8List sourceBytes,
+  ) async {
+    if (sourceBytes.isEmpty ||
+        sourceBytes.length > AvatarImageDecoder.maxSourceBytes) {
+      throw const FormatException('Avatar source exceeds image limits');
+    }
     final croppedBytes = await Navigator.of(context).push<Uint8List>(
       MaterialPageRoute(
         builder: (_) => AvatarCropScreen(sourceBytes: sourceBytes),
@@ -131,7 +152,7 @@ class SettingsScreenAvatarActions {
       return;
     }
     try {
-      await avatarService.setLocalAvatar(croppedBytes, mimeType: mimeType);
+      await avatarService.setLocalAvatar(croppedBytes, mimeType: 'image/png');
       if (!isMounted() || !context.mounted) {
         return;
       }
@@ -182,16 +203,5 @@ class SettingsScreenAvatarActions {
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(SnackBar(content: Text(context.strings.avatarDeleted)));
-  }
-
-  String _mimeTypeForPath(String fileName) {
-    final lower = fileName.toLowerCase();
-    if (lower.endsWith('.png')) {
-      return 'image/png';
-    }
-    if (lower.endsWith('.webp')) {
-      return 'image/webp';
-    }
-    return 'image/jpeg';
   }
 }

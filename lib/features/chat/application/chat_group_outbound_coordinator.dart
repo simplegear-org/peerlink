@@ -5,12 +5,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
-import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 
-import 'package:peerlink/core/messaging/chat_service.dart';
 import 'package:peerlink/features/chat/application/chat_runtime_api.dart';
 import 'package:peerlink/core/runtime/storage_service.dart';
 import 'package:peerlink/features/chat/domain/chat.dart';
@@ -27,7 +25,6 @@ class ChatGroupOutboundCoordinator {
     required ChatGroupFlowService groupFlowService,
     required ChatOutboundCodec outboundCodec,
     required StorageService storage,
-    required Future<void> Function(Chat chat) persistChatSummary,
     required Future<String> Function(Chat chat) ensureGroupKey,
     required Future<Uint8List?> Function({
       required String groupId,
@@ -79,17 +76,11 @@ class ChatGroupOutboundCoordinator {
       MessageStatus status,
     )
     updateMessageStatusById,
-    required Future<void> Function(
-      ChatMessage message, {
-      IncomingGroupMembersPayload? payload,
-    })
-    handleIncomingGroupMembersUpdate,
   }) : _facade = facade,
        _outboundService = outboundService,
        _groupFlowService = groupFlowService,
        _outboundCodec = outboundCodec,
        _storage = storage,
-       _persistChatSummary = persistChatSummary,
        _ensureGroupKey = ensureGroupKey,
        _encryptGroupBytes = encryptGroupBytes,
        _encryptGroupText = encryptGroupText,
@@ -106,15 +97,13 @@ class ChatGroupOutboundCoordinator {
        _ensureThumbnail = ensureThumbnail,
        _setStatus = setStatus,
        _notifyMessageUpdated = notifyMessageUpdated,
-       _updateMessageStatusById = updateMessageStatusById,
-       _handleIncomingGroupMembersUpdate = handleIncomingGroupMembersUpdate;
+       _updateMessageStatusById = updateMessageStatusById;
 
   final ChatRuntimeApi _facade;
   final ChatOutboundService _outboundService;
   final ChatGroupFlowService _groupFlowService;
   final ChatOutboundCodec _outboundCodec;
   final StorageService _storage;
-  final Future<void> Function(Chat chat) _persistChatSummary;
   final Future<String> Function(Chat chat) _ensureGroupKey;
   final Future<Uint8List?> Function({
     required String groupId,
@@ -165,11 +154,6 @@ class ChatGroupOutboundCoordinator {
     MessageStatus status,
   )
   _updateMessageStatusById;
-  final Future<void> Function(
-    ChatMessage message, {
-    IncomingGroupMembersPayload? payload,
-  })
-  _handleIncomingGroupMembersUpdate;
 
   Future<void> sendGroupFile(
     Chat groupChat, {
@@ -190,7 +174,6 @@ class ChatGroupOutboundCoordinator {
       fileSizeBytes: fileSizeBytes,
       mimeType: mimeType,
       replyTo: replyTo,
-      persistChatSummary: _persistChatSummary,
       collectGroupRecipients: _collectGroupRecipients,
       ensureGroupKey: _ensureGroupKey,
       encryptGroupBytes: _encryptGroupBytes,
@@ -216,7 +199,6 @@ class ChatGroupOutboundCoordinator {
     return _outboundService.sendGroupMessage(
       groupChat,
       message,
-      persistChatSummary: _persistChatSummary,
       ensureGroupKey: _ensureGroupKey,
       encryptGroupBytes: _encryptGroupBytes,
       encryptGroupText: _encryptGroupText,
@@ -291,18 +273,10 @@ class ChatGroupOutboundCoordinator {
     Map<String, dynamic> payload, {
     String? sourcePeerId,
   }) async {
-    final senderPeerId = sourcePeerId?.trim().isNotEmpty == true
-        ? sourcePeerId!.trim()
-        : (payload['senderPeerId'] as String? ?? '').trim();
-    if (senderPeerId.isEmpty) {
+    if (payload['action'] == 'check_self' ||
+        payload['action'] == 'self_absent') {
       return;
     }
-    final message = ChatMessage(
-      id: 'push-group-members:${DateTime.now().microsecondsSinceEpoch}',
-      peerId: senderPeerId,
-      kind: 'groupMembers',
-      text: '${ChatOutboundCodec.groupMembersPrefix}${jsonEncode(payload)}',
-    );
-    await _handleIncomingGroupMembersUpdate(message);
+    await _facade.pollRelay();
   }
 }

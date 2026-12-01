@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
@@ -270,6 +272,15 @@ class CallMediaStreamController {
     } catch (_) {}
     _localStream = null;
     _localVideoTrackController.resetAttachment();
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+      try {
+        await const MethodChannel(
+          'peerlink/media_audio/methods',
+        ).invokeMethod<void>('endCallAudio');
+      } catch (_) {
+        _log('audio:route cleanup deferred');
+      }
+    }
   }
 
   Future<void> disposeVideoSourceStream() async {

@@ -1,0 +1,21 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MPL-2.0
+
+#include "../Flutter/Generated.xcconfig"
+
+// Project-level Profile config imports Runner Pods. This native target must
+// not inherit their module maps, unsafe frameworks or linker flags.
+OTHER_CFLAGS =
+OTHER_CPLUSPLUSFLAGS =
+OTHER_SWIFT_FLAGS =
+// Keep exactly the hook-produced SQLite image in the extension's dyld graph.
+// No -lsqlite3/system provider, plugin registrant or alternate FFI loader.
+OTHER_LDFLAGS = -framework Flutter -Wl,-needed_framework,sqlcipher
+HEADER_SEARCH_PATHS =
+USER_HEADER_SEARCH_PATHS =
+FRAMEWORK_SEARCH_PATHS = $(DERIVED_FILE_DIR)/NseFlutter $(DERIVED_FILE_DIR)/NseFlutter/native_assets
+LIBRARY_SEARCH_PATHS =
+SWIFT_INCLUDE_PATHS =
+ENABLE_USER_SCRIPT_SANDBOXING = NO

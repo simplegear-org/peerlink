@@ -1,0 +1,17 @@
+group 'org.simplegear.peerlink_storage_protection'
+version '1.0-SNAPSHOT'
+buildscript {
+    repositories { google(); mavenCentral() }
+    dependencies { classpath 'com.android.tools.build:gradle:9.0.1' }
+}
+apply plugin: 'com.android.library'
+android {
+    namespace 'org.simplegear.peerlink_storage_protection'
+    compileSdk 36
+    defaultConfig { minSdk 23 }
+    testOptions { unitTests.includeAndroidResources = true }
+}
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.16.1'
+}

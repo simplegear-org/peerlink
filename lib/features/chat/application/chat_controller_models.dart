@@ -228,10 +228,12 @@ class IncomingGroupMembersPayload {
   final String ownerPeerId;
   final String action;
   final List<String> memberPeerIds;
+  final List<String> adminPeerIds;
   final List<String> changedPeerIds;
   final String? avatarBlobId;
   final String? avatarMimeType;
   final int? avatarUpdatedAtMs;
+  final int? avatarRevision;
   final Map<String, dynamic> raw;
 
   const IncomingGroupMembersPayload({
@@ -240,10 +242,12 @@ class IncomingGroupMembersPayload {
     required this.ownerPeerId,
     required this.action,
     required this.memberPeerIds,
+    required this.adminPeerIds,
     required this.changedPeerIds,
     required this.avatarBlobId,
     required this.avatarMimeType,
     required this.avatarUpdatedAtMs,
+    this.avatarRevision,
     required this.raw,
   });
 }
@@ -267,6 +271,10 @@ class IncomingGroupKeyRequestPayload {
   final String ownerPeerId;
   final String requesterPeerId;
   final String failedMessageId;
+  final int? currentKeyVersion;
+  final int? requestedKeyVersion;
+  final String? failedSenderPeerId;
+  final String? currentKeyFingerprint;
   final Map<String, dynamic> raw;
 
   const IncomingGroupKeyRequestPayload({
@@ -274,6 +282,10 @@ class IncomingGroupKeyRequestPayload {
     required this.ownerPeerId,
     required this.requesterPeerId,
     required this.failedMessageId,
+    this.currentKeyVersion,
+    this.requestedKeyVersion,
+    this.failedSenderPeerId,
+    this.currentKeyFingerprint,
     required this.raw,
   });
 }
@@ -345,6 +357,19 @@ final class IncomingGroupKeyRequestDispatch extends IncomingChatDispatch {
   final IncomingGroupKeyRequestPayload payload;
 
   const IncomingGroupKeyRequestDispatch(this.payload);
+}
+
+final class IncomingGroupKeyAckDispatch extends IncomingChatDispatch {
+  const IncomingGroupKeyAckDispatch(
+    this.groupId,
+    this.version,
+    this.fingerprint,
+    this.sender,
+  );
+  final String groupId;
+  final int version;
+  final String fingerprint;
+  final String sender;
 }
 
 final class IncomingGroupDeleteDispatch extends IncomingChatDispatch {

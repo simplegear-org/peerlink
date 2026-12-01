@@ -27,6 +27,7 @@ import '../push/push_api_client.dart';
 import '../push/push_event_factory.dart';
 import '../push/push_event_service.dart';
 import '../push/push_runtime_metadata_builder.dart';
+import '../runtime/server_availability.dart';
 import '../runtime/network_event_bus.dart';
 import '../runtime/network_event.dart';
 import '../runtime/push_servers_service.dart';
@@ -74,7 +75,7 @@ class MeshNode {
   final KademliaProtocol kademlia;
   final SignalingService signaling;
   final PushApiClient pushApiClient;
-  final SecureStorageBox settingsBox;
+  final ApplicationStateBox settingsBox;
   final StorageService storage;
 
   final Map<String, PeerSession> _peerSessions = {};
@@ -99,6 +100,7 @@ class MeshNode {
   late final PushAccessPolicySyncService _pushAccessPolicySync;
   late final PushDeviceRegistrationService _pushDeviceSync;
   late final ModerationDeliveryService _moderationDelivery;
+  Future<void>? _disposeFuture;
   int _logSeq = 0;
 
   MeshNode({
@@ -158,6 +160,26 @@ class MeshNode {
     _log('construct instance=$instanceId');
   }
 
+  /// Releases every runtime collaborator owned by this foreground node.
+  /// It is intentionally single-flight because app shutdown may race with a
+  /// failed startup cleanup.
+  Future<void> dispose() => _disposeFuture ??= _dispose();
+
+  Future<void> _dispose() async {
+    await _signalingSubscription?.cancel();
+    await _peersSubscription?.cancel();
+    _signalingSubscription = null;
+    _peersSubscription = null;
+    await signaling.close();
+    await calls.dispose();
+    turnAllocator.dispose();
+    await messaging.dispose();
+    transport.dispose();
+    await events.dispose();
+    await _discoveredPeersController.close();
+    await _peerPresenceController.close();
+  }
+
   /// Инициализирует зависимости узла и подписывается на signaling события.
   Future<void> initialize() async {
     await identity.initialize();
@@ -166,6 +188,17 @@ class MeshNode {
     );
     _peersSubscription = signaling.peersStream.listen(_handleDiscoveredPeers);
     _log('initialize:signaling subscribed');
+  }
+
+  void configurePushRouting({
+    required List<Uri> Function() candidates,
+    required void Function(Uri endpoint, ServerAvailability availability)
+    reportAvailability,
+  }) {
+    _pushEventService.setRouting(
+      candidates: candidates,
+      reportAvailability: reportAvailability,
+    );
   }
 
   /// Подключает peer в routing и поднимает обязательную transport-сессию.
@@ -187,6 +220,17 @@ class MeshNode {
   Future<int> pollRelay({List<String>? relayServers}) async {
     return messaging.pollRelay(relayServers: relayServers);
   }
+
+  void setRunnerForeground(bool foreground) =>
+      messaging.setRunnerForeground(foreground);
+
+  Future<int> pollRelayForWake({
+    List<String>? relayServers,
+    required DateTime deadline,
+  }) => messaging.pollRelayForWake(
+    relayServers: relayServers,
+    deadline: deadline,
+  );
 
   bool _shouldInitiateDial(String peerId) {
     return identity.nodeId.compareTo(peerId) < 0;
@@ -414,11 +458,15 @@ class MeshNode {
     String? relayScopeKind,
     String? relayBlobId,
     String? relayMessageId,
+    int? keyVersion,
   }) async {
     final resolvedRelayScopeKind = (relayScopeKind?.trim().isNotEmpty ?? false)
         ? relayScopeKind!.trim()
         : 'group';
-    final resolvedRelayServerId = _resolveRelayServerId(relayServerId);
+    final resolvedRelayServerId = _resolveRelayServerId(
+      relayServerId,
+      relayServers ?? const <String>[],
+    );
     final draft = _pushEventFactory.buildGroupMessage(
       senderUserId: identity.nodeId,
       groupId: groupId,
@@ -433,6 +481,7 @@ class MeshNode {
         relayMessageId: relayMessageId,
       ),
       notificationType: notificationType,
+      keyVersion: keyVersion,
     );
     await _pushEventService.send(draft, logLabel: 'push event');
     _log(
@@ -441,6 +490,19 @@ class MeshNode {
       'relayServerId=${resolvedRelayServerId ?? '-'} scope=$resolvedRelayScopeKind',
     );
   }
+
+  Future<void> sendAcceptedGroupKeyControlWake(AcceptedGroupKeyControl event) =>
+      _pushEventService.sendGroupKeyControlWake(
+        recipient: event.recipient,
+        groupId: event.groupId,
+        version: event.version,
+        servers: _pushRuntimeMetadataBuilder.collectAvailableServers(),
+        relayHint: PushRelayHint(
+          serverId: _resolveRelayServerId(null, event.relayServers),
+          servers: event.relayServers,
+          scopeKind: 'direct',
+        ),
+      );
 
   Future<void> sendDirectPushEvent({
     required String directPeerId,
@@ -456,7 +518,10 @@ class MeshNode {
     final resolvedRelayScopeKind = (relayScopeKind?.trim().isNotEmpty ?? false)
         ? relayScopeKind!.trim()
         : 'direct';
-    final resolvedRelayServerId = _resolveRelayServerId(relayServerId);
+    final resolvedRelayServerId = _resolveRelayServerId(
+      relayServerId,
+      relayServers ?? const <String>[],
+    );
     final draft = _pushEventFactory.buildDirectMessage(
       senderUserId: identity.nodeId,
       directPeerId: directPeerId,
@@ -625,20 +690,25 @@ class MeshNode {
     return 'unknown';
   }
 
-  String? _resolveRelayServerId(String? explicit) {
+  /// A Push hint may name only an endpoint confirmed by the write receipt.
+  /// Configured relays are topology, not evidence that the object was stored.
+  String? _resolveRelayServerId(
+    String? explicit,
+    Iterable<String> successfulRelayEndpoints,
+  ) {
     final normalizedExplicit = explicit?.trim();
     if (normalizedExplicit != null && normalizedExplicit.isNotEmpty) {
       return normalizedExplicit;
     }
-    if (_relayServers.isEmpty) {
-      return null;
+    for (final endpoint in successfulRelayEndpoints) {
+      final relayUri = Uri.tryParse(endpoint.trim());
+      if (relayUri == null || relayUri.host.isEmpty) {
+        continue;
+      }
+      final normalizedPort = relayUri.hasPort ? ':${relayUri.port}' : '';
+      return '${relayUri.host}$normalizedPort';
     }
-    final relayUri = Uri.tryParse(_relayServers.first.trim());
-    if (relayUri == null || relayUri.host.isEmpty) {
-      return null;
-    }
-    final normalizedPort = relayUri.hasPort ? ':${relayUri.port}' : '';
-    return '${relayUri.host}$normalizedPort';
+    return null;
   }
 
   List<String> _connectedTargetBootstrapServersForPeer(String calleeUserId) {

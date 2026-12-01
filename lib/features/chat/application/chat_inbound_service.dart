@@ -8,7 +8,8 @@ import 'dart:typed_data';
 import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 
 import 'package:peerlink/core/messaging/chat_service.dart';
-import 'package:peerlink/features/chat/application/chat_runtime_api.dart';
+import 'package:peerlink/core/messaging/inbound_execution.dart';
+import 'package:peerlink/features/chat/application/chat_inbound_ports.dart';
 import 'package:peerlink/core/relay/relay_models.dart';
 import 'package:peerlink/core/runtime/storage_service.dart';
 import 'package:peerlink/features/moderation/application/access_policy_api.dart';
@@ -24,8 +25,9 @@ import 'package:peerlink/features/chat/application/chat_group_content_inbound_ha
 import 'package:peerlink/features/chat/application/chat_inbound_classifier.dart';
 
 class ChatInboundService {
-  final ChatRuntimeApi facade;
-  final SecureStorageBox settingsBox;
+  final InboundAccountPort facade;
+  final String Function() localPeerIdProvider;
+  final ApplicationStateBox settingsBox;
   final ProfileInboundHandler avatarService;
   final ChatInboundClassifier inboundClassifier;
   final AccessPolicyApi accessControl;
@@ -35,10 +37,11 @@ class ChatInboundService {
   final ChatDirectBlobInboundHandler _directBlobInboundHandler =
       const ChatDirectBlobInboundHandler();
   final ChatGroupContentInboundHandler _groupContentInboundHandler =
-      const ChatGroupContentInboundHandler();
+      ChatGroupContentInboundHandler();
 
   ChatInboundService({
     required this.facade,
+    required this.localPeerIdProvider,
     required this.settingsBox,
     required this.avatarService,
     required this.inboundClassifier,
@@ -66,8 +69,12 @@ class ChatInboundService {
       IncomingProfileAvatarRemoveDispatch() ||
       IncomingProfileAvatarQueryDispatch() ||
       IncomingProfileUsernameDispatch() => IncomingInteractionType.profile,
-      IncomingGroupInviteDispatch() => IncomingInteractionType.groupInvite,
+      IncomingGroupInviteDispatch(payload: final payload) =>
+        payload.raw['adminDelegation'] is Map
+            ? IncomingInteractionType.groupControl
+            : IncomingInteractionType.groupInvite,
       IncomingGroupKeyDispatch() ||
+      IncomingGroupKeyAckDispatch() ||
       IncomingGroupKeyRequestDispatch() ||
       IncomingGroupDeleteDispatch() ||
       IncomingGroupChatDeleteDispatch() ||
@@ -100,6 +107,7 @@ class ChatInboundService {
 
   Future<void> handleIncomingMessage(
     ChatMessage msg, {
+    bool deferRejected = false,
     required Future<void> Function(
       ChatMessage msg,
       IncomingGroupInvitePayload? payload,
@@ -110,6 +118,8 @@ class ChatInboundService {
       IncomingGroupKeyPayload? payload,
     )
     handleIncomingGroupKey,
+    Future<void> Function(ChatMessage, IncomingGroupKeyAckDispatch)?
+    handleIncomingGroupKeyAck,
     required Future<void> Function(
       ChatMessage msg,
       IncomingGroupKeyRequestPayload? payload,
@@ -171,11 +181,34 @@ class ChatInboundService {
       required String fromPeerId,
       required String message,
       required int badgeCount,
+      String? chatId,
+      String? messageId,
+      String? senderPeerId,
+      String? groupTitle,
     })
     showMessageNotification,
   }) async {
     final dispatch = inboundClassifier.classifyIncomingMessage(msg);
+    // Filter only direct display/media delivery. Group/account controls and
+    // authored historical outgoing messages retain their existing workflows.
+    if (dispatch is IncomingDisplayableDispatch ||
+        dispatch is IncomingDirectBlobRefDispatch) {
+      final local = localPeerIdProvider().trim();
+      final peer = msg.peerId.trim();
+      final sender = msg.senderPeerId?.trim();
+      if (local.isEmpty) throw StateError('Local peer identity is not ready');
+      if (peer.isEmpty || peer == local || sender == local) {
+        developer.log(
+          '[chat] direct inbound rejected: invalid local/remote identity',
+          name: 'chat',
+        );
+        return;
+      }
+    }
     if (_dropIncomingForAccessControl(msg, dispatch)) {
+      if (deferRejected) {
+        throw const InboundStopped(InboundRunStatus.retryRequired);
+      }
       return;
     }
     switch (dispatch) {
@@ -223,6 +256,9 @@ class ChatInboundService {
       case IncomingGroupKeyRequestDispatch(payload: final payload):
         await handleIncomingGroupKeyRequest(msg, payload);
         return;
+      case IncomingGroupKeyAckDispatch():
+        await handleIncomingGroupKeyAck?.call(msg, dispatch);
+        return;
       case IncomingGroupDeleteDispatch(payload: final payload):
         await handleIncomingGroupDelete(msg, payload);
         return;
@@ -264,7 +300,7 @@ class ChatInboundService {
           text: msg.text,
           senderPeerId: msg.peerId,
           incoming: true,
-          timestamp: DateTime.now(),
+          timestamp: msg.sentAt,
           kind: msg.kind == 'file' ? MessageKind.file : MessageKind.text,
           fileName: msg.fileName,
           mimeType: msg.mimeType,
@@ -308,6 +344,7 @@ class ChatInboundService {
     appendMessage,
     required void Function(String peerId) notifyMessageUpdated,
     required String localPeerId,
+    required Future<void> Function(Chat chat, String inviter) requestInviter,
   }) async {
     await _groupControlInboundHandler.handleInvite(
       msg,
@@ -319,6 +356,7 @@ class ChatInboundService {
       appendMessage: appendMessage,
       notifyMessageUpdated: notifyMessageUpdated,
       localPeerId: localPeerId,
+      requestInviter: requestInviter,
     );
   }
 
@@ -424,6 +462,10 @@ class ChatInboundService {
       required String fromPeerId,
       required String message,
       required int badgeCount,
+      String? chatId,
+      String? messageId,
+      String? senderPeerId,
+      String? groupTitle,
     })
     showMessageNotification,
   }) async {
@@ -479,6 +521,10 @@ class ChatInboundService {
       required String fromPeerId,
       required String message,
       required int badgeCount,
+      String? chatId,
+      String? messageId,
+      String? senderPeerId,
+      String? groupTitle,
     })
     showMessageNotification,
   }) async {
@@ -510,7 +556,28 @@ class ChatInboundService {
     required Future<void> Function(String groupId) restoreDeletedGroup,
     required Map<String, Chat> chats,
     required String? Function(String groupId) knownGroupOwnerPeerId,
+    required List<String> Function(String groupId) knownGroupAdminPeerIds,
     required String localPeerId,
+    required Future<List<Map<String, dynamic>>> Function({
+      required String groupId,
+      required String ownerPeerId,
+      required List<String> adminPeerIds,
+      required int delegationVersion,
+    })
+    issueRelayGroupAdminDelegations,
+    required Future<void> Function(Chat chat) publishAdminDelegations,
+    required String Function({
+      required Chat groupChat,
+      required String action,
+      required List<String> changedPeerIds,
+    })
+    encodeGroupMembersPayload,
+    required Future<void> Function(
+      String peerId, {
+      required String kind,
+      required String text,
+    })
+    sendControlMessage,
     required Future<void> Function(Chat chat) persistChatSummary,
     required Future<void> Function({
       required Chat groupChat,
@@ -531,6 +598,8 @@ class ChatInboundService {
     })
     handleIncomingGroupLeave,
     required void Function(String peerId) notifyMessageUpdated,
+    Future<void> Function(String, Set<String>, Set<String>, Object?)?
+    admitRoster,
   }) async {
     await _groupContentInboundHandler.handleIncomingGroupMembersUpdate(
       msg,
@@ -540,13 +609,19 @@ class ChatInboundService {
       restoreDeletedGroup: restoreDeletedGroup,
       chats: chats,
       knownGroupOwnerPeerId: knownGroupOwnerPeerId,
+      knownGroupAdminPeerIds: knownGroupAdminPeerIds,
       localPeerId: localPeerId,
+      issueRelayGroupAdminDelegations: issueRelayGroupAdminDelegations,
+      publishAdminDelegations: publishAdminDelegations,
+      encodeGroupMembersPayload: encodeGroupMembersPayload,
+      sendControlMessage: sendControlMessage,
       persistChatSummary: persistChatSummary,
       saveGroupAvatarBytes: saveGroupAvatarBytes,
       downloadBlob: downloadBlob,
       decryptGroupBytes: decryptGroupBytes,
       handleIncomingGroupLeave: handleIncomingGroupLeave,
       notifyMessageUpdated: notifyMessageUpdated,
+      admitRoster: admitRoster,
     );
   }
 
@@ -631,6 +706,10 @@ class ChatInboundService {
       required String fromPeerId,
       required String message,
       required int badgeCount,
+      String? chatId,
+      String? messageId,
+      String? senderPeerId,
+      String? groupTitle,
     })
     showMessageNotification,
   }) async {
@@ -683,6 +762,10 @@ class ChatInboundService {
       required String fromPeerId,
       required String message,
       required int badgeCount,
+      String? chatId,
+      String? messageId,
+      String? senderPeerId,
+      String? groupTitle,
     })
     showMessageNotification,
   }) async {

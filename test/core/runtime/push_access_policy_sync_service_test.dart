@@ -131,6 +131,29 @@ void main() {
     expect(apiClient.calls.last.policyVersion, 3);
   });
 
+  test(
+    'accepts a stale policy when the server already has the same snapshot',
+    () async {
+      apiClient.stalePolicyVersion = 2;
+      apiClient.staleSnapshotMatchesRequest = true;
+      final service = PushAccessPolicySyncService(
+        identity: identity,
+        storage: storage,
+        pushApiClient: apiClient,
+      );
+
+      await service.syncNow(reason: 'startup', force: true);
+
+      expect(apiClient.calls, hasLength(1));
+      expect(apiClient.calls.single.policyVersion, 1);
+
+      await service.syncNow(reason: 'unchanged', force: true);
+
+      expect(apiClient.calls, hasLength(2));
+      expect(apiClient.calls.last.policyVersion, 2);
+    },
+  );
+
   test('uses runtime push resolver before storage endpoints', () async {
     await storage.getSettings().delete('push_servers');
     final service = PushAccessPolicySyncService(
@@ -258,6 +281,7 @@ void main() {
 class _FakePushApiClient extends PushApiClient {
   bool fail = false;
   int? stalePolicyVersion;
+  bool staleSnapshotMatchesRequest = false;
   Completer<void>? firstSyncGate;
   final List<_PolicyCall> calls = <_PolicyCall>[];
 
@@ -307,6 +331,7 @@ class _FakePushApiClient extends PushApiClient {
         ok: true,
         stale: true,
         policyVersion: staleVersion,
+        snapshotHash: staleSnapshotMatchesRequest ? snapshotHash : null,
       );
     }
     stalePolicyVersion = null;

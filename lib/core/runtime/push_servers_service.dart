@@ -5,13 +5,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
-import 'dart:io';
 
 import 'app_file_logger.dart';
 import 'server_availability.dart';
 import 'server_availability_poller.dart';
 import 'server_availability_provider.dart';
+import 'structured_diagnostic.dart';
 import 'server_runtime_utils.dart';
+import 'server_health_probe_worker.dart';
 import 'storage_service.dart';
 
 class PushServerEntry {
@@ -83,7 +84,7 @@ class PushServersService implements ServerAvailabilityProvider {
     );
   }
 
-  SecureStorageBox get _settings => storage.getSettings();
+  ApplicationStateBox get _settings => storage.getSettings();
 
   @override
   String get providerKey => 'push';
@@ -98,11 +99,16 @@ class PushServersService implements ServerAvailabilityProvider {
   @override
   List<String> get serverKeys => List<String>.unmodifiable(activeEndpoints);
 
-  @override
-  Future<void> initialize() async {
+  /// Restores durable configuration without probes or runtime operations.
+  void restoreLocal() {
     entries
       ..clear()
       ..addAll(_load());
+  }
+
+  @override
+  Future<void> initialize() async {
+    restoreLocal();
     await _migrateLegacyPushServerUrl();
     _poller.syncKeys();
     await _persist();
@@ -298,6 +304,10 @@ class PushServersService implements ServerAvailabilityProvider {
     await _poller.refreshAvailability();
   }
 
+  void pauseProbing() => _poller.pause();
+
+  void resumeProbing() => _poller.resume();
+
   @override
   void dispose() {
     _disposed = true;
@@ -408,37 +418,67 @@ class PushServersService implements ServerAvailabilityProvider {
       );
     }
 
-    final client = HttpClient();
-    ServerRuntimeUtils.enableHostMatchingBadCertificateForHttps(client, uri);
-
+    final diagnostic = AppFileLogger.newContext;
+    final elapsed = Stopwatch()..start();
+    diagnostic.event(
+      DiagnosticEventCode.pushHealthProbe,
+      DiagnosticComponent.runtime,
+      DiagnosticStage.operation,
+      DiagnosticResult.start,
+    );
     try {
-      final healthStatusCode =
-          await ServerRuntimeUtils.requestStatusWithTimeout(
-            client: client,
-            uri: uri.resolve('/health'),
-            method: 'GET',
-            timeout: _probeTimeout,
-          );
-      if (healthStatusCode == null) {
-        return ServerAvailability.unavailable(
-          error: 'таймаут проверки ${_probeTimeout.inSeconds}с',
-          checkedAt: DateTime.now(),
-        );
-      }
-      if (healthStatusCode == 200) {
-        return ServerAvailability.available(checkedAt: DateTime.now());
-      }
-      return ServerAvailability.unavailable(
-        error: 'health status $healthStatusCode',
-        checkedAt: DateTime.now(),
+      final result = await runServerHealthProbeInWorker(
+        kind: ServerHealthProbeKind.push,
+        endpoint: trimmed,
+        timeout: _probeTimeout,
       );
+      final reason = switch (result.failure) {
+        ServerHealthProbeFailure.timeout => DiagnosticReason.networkTimeout,
+        ServerHealthProbeFailure.socket => DiagnosticReason.socketFailure,
+        ServerHealthProbeFailure.tls => DiagnosticReason.tlsFailure,
+        ServerHealthProbeFailure.http => DiagnosticReason.httpFailure,
+        ServerHealthProbeFailure.invalidAddress =>
+          DiagnosticReason.invalidConfiguration,
+        ServerHealthProbeFailure.unexpected =>
+          DiagnosticReason.unclassifiedError,
+        null => DiagnosticReason.none,
+      };
+      final checkpoint = switch (result.phase) {
+        ServerHealthProbePhase.connection =>
+          DiagnosticCheckpoint.pushHealthConnect,
+        ServerHealthProbePhase.responseHeaders =>
+          DiagnosticCheckpoint.pushHealthResponseHeaders,
+        ServerHealthProbePhase.responseBody =>
+          DiagnosticCheckpoint.pushHealthResponseBody,
+        null => null,
+      };
+      diagnostic.event(
+        DiagnosticEventCode.pushHealthProbe,
+        DiagnosticComponent.runtime,
+        DiagnosticStage.completion,
+        result.available ? DiagnosticResult.success : DiagnosticResult.failed,
+        reason: reason,
+        checkpoint: checkpoint,
+        elapsed: elapsed.elapsed,
+        httpStatus: result.httpStatus,
+      );
+      final checkedAt = DateTime.now();
+      return result.available
+          ? ServerAvailability.available(checkedAt: checkedAt)
+          : ServerAvailability.unavailable(
+              error: result.error ?? 'push probe failed',
+              checkedAt: checkedAt,
+            );
     } catch (error) {
-      return ServerAvailability.unavailable(
-        error: ServerRuntimeUtils.shortError(error, maxLength: 140),
-        checkedAt: DateTime.now(),
+      diagnostic.event(
+        DiagnosticEventCode.pushHealthProbe,
+        DiagnosticComponent.runtime,
+        DiagnosticStage.completion,
+        DiagnosticResult.failed,
+        reason: classifyDiagnosticError(error),
+        elapsed: elapsed.elapsed,
       );
-    } finally {
-      client.close(force: true);
+      rethrow;
     }
   }
 

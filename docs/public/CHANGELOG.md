@@ -1,7 +1,197 @@
 # CHANGELOG
 
-All notable PeerLink application changes should be recorded in this file.
+PeerLink product changes are recorded here. Unpublished versions are explicitly
+marked as release candidates.
 
+## [4.0.15+2026112802] - 2026-11-28
+
+Release candidate — not yet published.
+
+### Changed
+
+- Improved key-delivery status for group owners and administrators, including
+  administrators appointed after a key rotation.
+- Improved background delivery of group keys and confirmations on Android and
+  iOS when the operating system grants execution time.
+- TURN checks try a limited number of connection alternatives in parallel and
+  cancel redundant checks after a successful response.
+
+### Fixed
+
+- Prevented stale local group permissions from authorizing key rotation.
+- Pending key confirmations can retry when foreground work hands off to a
+  background wake.
+- Improved cancellation and cleanup of background network and storage work.
+- Improved server availability checks and cleanup when probing stops.
+- Reduced duplicate incoming-call controls on iPhone: active app calls use
+  the PeerLink screen when system reporting is optional; required system
+  calls use CallKit instead of a second in-app answer/decline screen.
+
+
+## [4.0.14+2026112801] - 2026-11-28
+
+Release candidate.
+
+### Changed
+
+- Locked Android phones use the regular call screen, including on consecutive
+  calls. The system notification clears when the screen appears and remains available
+  if Android blocks full-screen display. Ending or declining the call restores the lock screen.
+- Group owners and admins can see how many members confirmed receipt of the current
+  encryption key and rotate it manually. Key updates and confirmations can retry
+  in the background on Android and iOS, including after a restart. Supported relays
+  can retain them for up to 30 days. Existing encrypted group attachments remain readable.
+- Exported logs have more detail on background sync, Android call actions and
+  Push server checks.
+
+### Fixed
+
+- Declines from Android call notifications can retry when delivery is interrupted.
+- Fixed Android notifications for photos and other attachments in direct chats so
+  they clear when the conversation is read.
+- Improved iOS background stability when the app goes to sleep and verified message
+  previews when the app and notification extension access shared storage. The extension
+  can skip rejected group messages and keep looking for a valid preview.
+- Open group chats now refresh after messages arrive in the background without
+  losing drafts or the unread state.
+- Push and Relay server checks now time out and update each server’s status independently.
+
+## [4.0.4+2026112401] - 2026-11-24
+
+Unpublished release candidate.
+
+### Fixed
+
+- Fixed intermittent failures when administrators add or remove group members.
+  Newly invited members can confirm the administrator’s role with the owner.
+- Group key delivery now recovers when devices hold different keys for the same version.
+
+## [4.0.3+2026112302] - 2026-11-23
+
+Unpublished release candidate.
+
+### Changed
+
+- Exported log filenames now start with the first five characters of your
+  PeerID, followed by the local date and time of export. Archives from the
+  same export are numbered from oldest to newest.
+
+### Fixed
+
+- Fixed an issue where sending a message after removal from a group could make
+  the sender appear in their own member list again. A device with an outdated
+  list can now confirm its removal with the group owner.
+- Fixed an issue where other members could receive a “Text” notification for
+  a group message that never appeared in the chat.
+
+## [4.0.2+2026112301] - 2026-11-23
+
+Unpublished release candidate.
+
+### Changed
+
+- Group encryption keys can now update automatically to restore delivery of
+  new messages. Group owners no longer need to start recovery manually.
+
+### Fixed
+
+- Group message delivery can resume after the connection recovers, without
+  restarting the app.
+
+## [4.0.0+2026111202] - 2026-11-12
+
+Release candidate — not yet published.
+
+### Changed
+
+- Improved iOS notification previews for direct and group chats, including
+  messages already received but still unread, and updated the unread-message
+  and missed-call badge. Already saved messages can supply verified previews
+  during a network failure; messages not yet saved still need a reachable relay.
+- Keep browsing local chats offline; reconnecting preserves open conversations
+  and the text you are typing.
+- See photos and videos in the chat while they are being prepared. Reduced
+  processing delays for large files and fixed errors when sending several files.
+- Improved voice-message handling, video playback, attachment thumbnails and
+  saving media to the gallery.
+- Unified encrypted local storage for chats and media, with visible progress
+  and resumable data preparation during upgrades. Fixed preparation being blocked
+  when upgrading from 3.14.3.
+- Improved group administrator recovery after restart, names and avatars,
+  navigation to unread messages and chat-list previews.
+- Improved Android group notification titles, sender names and read dismissal,
+  plus incoming and missed-call handling.
+- During video calls, bringing the phone to your ear temporarily disables the
+  camera and speakerphone; moving it away restores your previous settings.
+
+## [3.14.5+2026092801] - 2026-09-28
+
+### Changed
+
+- macOS support now requires macOS 12 or newer.
+
+### Fixed
+
+- Fixed administrator membership mutations being rejected when delegation
+  delivery arrived out of order.
+- Fixed administrator membership mutations being rejected because relay and
+  administrator received different delegation-token snapshots.
+- Fixed failed group creation leaving ghost group state.
+- Group information now clearly marks when the current user is no longer a
+  participant.
+- Removing a participant now updates local group state after relay confirmation;
+  key and membership-control delivery continues in the background.
+- Incoming messages and media now display the sender's timestamp instead of
+  their local receive time.
+
+## [3.14.4+2026092501] - 2026-09-25
+
+### Changed
+
+- Group owners can designate administrators. Administrators can add members
+  and remove regular members, while administrator roles and protected members
+  remain under the owner's control.
+- Group administrators can now add participants and remove regular members
+  through expiring owner-signed relay delegations. Removing or changing an
+  administrator atomically rotates the delegation version and reissues tokens
+  to remaining administrators.
+- Group removals now use signed `group_remove_member` controls; legacy remove
+  controls remain compatible, while owner and administrators are protected.
+- Owner-issued group administrator delegation tokens now expire after 999 days;
+  version rotation continues to revoke them immediately.
+- Admin invitations now carry a verified owner delegation and are delivered
+  before the rotated group key, so new members can see the group and send
+  encrypted messages immediately.
+
+### Fixed
+
+- Peers discovered through the network, including members of shared groups,
+  no longer appear automatically in Contacts.
+- Profile cards now show the PeerLink name separately, even when a local
+  contact alias is used as the main display name.
+- Group administrators can again open the participant-removal list, which now
+  contains only regular members; swipe removal likewise no longer targets
+  another administrator.
+- Assigning administrator rights immediately after adding a participant no
+  longer loses the role update: group controls preserve causal order per group.
+- Group-key and membership updates no longer wait for a serial Push request per
+  participant: encrypted controls are sent in bounded parallel batches and one
+  group Push wakes the affected group; group-management UI is no longer held by
+  the full fan-out.
+- A group member that has not yet received the current key no longer generates
+  a conflicting key and sends unreadable content; it requests the key from the
+  owner first. Admin group invitations now also wake the recipient through a
+  direct Push event.
+- A failing Push endpoint no longer prevents encrypted delivery self-checks on
+  other configured Push endpoints.
+- Access-policy sync now adopts a stale server version without rewriting the
+  policy when both sides already have the same snapshot, preventing needless
+  policy-version growth.
+- Encrypted Push self-checks received while the app is foreground are now
+  consumed silently and can verify the delivery channel just like background
+  callbacks.
+- On iOS, encrypted Push self-checks restored by the native fallback are also
+  consumed silently instead of entering ordinary Push processing.
 
 ## [3.14.3+2026092202] - 2026-09-22
 
@@ -20,7 +210,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Migrated the Android app module to AGP built-in Kotlin and updated
   `url_launcher_android` for compatibility. The legacy new-DSL opt-out remains
   only for the current Flutter Gradle Plugin limitation.
-
 
 ## [3.14.1+2026092001] - 2026-09-20
 
@@ -45,8 +234,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Concurrent push device-state sync requests now share one in-flight operation,
   avoiding duplicate device registration and access-policy uploads at startup.
 
-## [Unreleased]
-
 ## [3.14.0+2026091701] - 2026-09-17
 
 ### Changed
@@ -68,7 +255,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Fixed rapid notification-mute changes so each latest snapshot is synchronized
   after an already active push-policy request.
 
-
 ## [3.13.2+2026091601] - 2026-09-16
 
 ### Changed
@@ -85,7 +271,6 @@ All notable PeerLink application changes should be recorded in this file.
   Referrer is Invite-owned platform infrastructure.
 - After accepting a short invite, the accepting peer now best-effort sends its
   configured username and avatar to the inviter.
-
 
 ## [3.13.1+2026091002] - 2026-09-10
 
@@ -111,7 +296,6 @@ All notable PeerLink application changes should be recorded in this file.
   Android Install Referrer recovery, a safe iOS fallback, and redacted invite
   lifecycle diagnostics.
 
-
 ## [3.13.0+2026091001] - 2026-09-10
 
 ### Changed
@@ -128,14 +312,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Chunked media upload now makes a single five-second attempt per relay before
   failover; a failed relay is locally excluded for two minutes, preventing
   stale shared health from delaying subsequent media.
-
-### Verified
-
-- `dart format .`
-- `flutter analyze`
-- `flutter test test/architecture` (48 tests)
-- `flutter test test/core/relay/http_relay_client_test.dart`
-- `flutter test` (449 tests)
 
 ## [3.12.9+2026090902] - 2026-09-09
 
@@ -159,17 +335,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Incoming relay media ignores delayed outgoing progress statuses and cannot
   show `Sending 100%` after reception.
 
-### Verified
-
-- `dart format .`
-- `flutter analyze`
-- `flutter test test/architecture` (48 tests)
-- `flutter test`
-- `flutter test test/core/relay/http_relay_client_test.dart`
-- `flutter test test/features/chat/application/chat_media_restore_service_test.dart`
-- `flutter analyze` for the changed relay/chat files.
-
-
 ## [3.12.8+2026090901] - 2026-09-09
 
 ### Changed
@@ -182,15 +347,6 @@ All notable PeerLink application changes should be recorded in this file.
   presentation state.
 - Added architecture guards for history, direct message collection mutation,
   and forbidden cleanup/moderation/crypto/relay imports.
-
-### Verified
-
-- `dart format .`
-- `flutter analyze`
-- `flutter test test/architecture` (43 tests)
-- `flutter test test/features/chat` (15 tests)
-- `flutter test` (438 tests)
-
 
 ## [3.11.9+2026090802] - 2026-09-08
 
@@ -206,7 +362,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Updated Terms acceptance version to require acceptance of the new safety policy.
 - Preserved metadata-only moderation reporting without exposing private E2EE message content, media, chat history, or encryption keys.
 - Added automated coverage for blocking, reporting, offline retry, content visibility, unblocking, and Terms acceptance flows.
-
 
 ## [3.11.8+2026090801] - 2026-09-08
 
@@ -236,15 +391,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Added storage destination, exception, and stack-trace logging for media save
   failures without logging encrypted payloads or keys.
 
-### Verified
-
-- `flutter analyze`
-- `flutter test` (428 tests)
-- Android release update installed without clearing application data.
-- Direct and group relay media restored successfully on device; retained direct
-  trace confirmed download, decrypt, save, SQLite persistence, and retry clear.
-
-
 ## [3.12.7+2026090701] - 2026-09-07
 
 ### Changed
@@ -257,20 +403,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Reduced `ChatController` direct coupling to concrete media coordinators and
   added an architecture guard preventing regression to direct media workflow
   imports.
-- Updated architecture backlog and service-map documentation for the new media
-  boundary.
-
-### Verified
-
-- `dart format .`
-- `flutter analyze`
-- `flutter test`
-- `flutter test test/architecture`
-- `flutter test test/features/chat`
-- `flutter test test/core/messaging`
-- `flutter test test/core/relay`
-- `flutter test test/ui/state`
-
 
 ## [3.12.6+2026090604] - 2026-09-06
 
@@ -287,20 +419,11 @@ All notable PeerLink application changes should be recorded in this file.
 - Added architecture guards for the new composition ports, grouped dependency
   surface, and ChatController message/group facade usage.
 
-### Verified
-
-- `dart format .`
-- `flutter analyze`
-- `flutter test test/architecture`
-- `flutter test`
-
-
 ## [3.12.5+2026090603] - 2026-09-06
 
 ### Changed
 
 - Optimization and refactoring `StorageService`
-
 
 ## [3.12.4+2026090602] - 2026-09-06
 
@@ -323,18 +446,12 @@ All notable PeerLink application changes should be recorded in this file.
 - Added architecture guards that prevent `ChatController` and
   `features/chat/application` from importing unrestricted `NodeFacade`.
 
-### Verified
-
-- `flutter test test/architecture test/ui/state/settings_controller_server_config_test.dart`
-- `flutter test test/ui/state/chat_group_flow_service_test.dart test/ui/state/chat_inbound_service_test.dart test/ui/state/chat_outgoing_relay_media_resume_service_test.dart`
-
 ## [3.12.3+2026090601] - 2026-09-06
 
 ### Changed
 
-- Completed local PR1/PR2 refactor plan status: added a safety-net manifest
-  test for CI/architecture/capability/critical-flow coverage and removed
-  singleton runtime state from `NetworkDependencies.create`.
+- Added a safety-net manifest test for CI/architecture/capability/critical-flow
+  coverage and removed singleton runtime state from `NetworkDependencies.create`.
 - Completed PR7 runtime cleanup first slice: call log/native call bridges moved
   to `features/calls`, contacts moved to `features/contacts`, avatar/profile
   service moved to `features/profile`, and chat Drift database moved to
@@ -342,8 +459,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Kept old runtime/UI paths as temporary compatibility exports.
 - Added architecture guardrails for explicit `core/runtime` inventory,
   migrated forwarding exports, and cross-feature concrete import prevention.
-- Updated architecture, refactor-plan, backlog, project-structure, service-map,
-  service-API-map, and provenance documentation for PR7.
 - Completed PR8 MeshNode integration boundaries: introduced
   `CallControlTransport`, added `ReliableCallControlAdapter`, and moved
   Calls ↔ Chat reliable-control wiring out of `MeshNode` into
@@ -354,14 +469,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Added tests for the call-control adapter, injected call-control transport,
   MeshNode callback-wiring guardrail, and MeshNode `StorageService`
   / integration-helper construction guardrails.
-
-### Verified
-
-- `dart format --output=none --set-exit-if-changed .`
-- `flutter analyze`
-- `flutter test`
-- `flutter test test/core/node/reliable_call_control_adapter_test.dart test/core/node/mesh_node_smoke_test.dart test/core/calls/call_service_test.dart test/architecture/feature_boundary_test.dart`
-
 
 ## [3.12.2+2026090504] - 2026-09-05
 
@@ -376,8 +483,7 @@ All notable PeerLink application changes should be recorded in this file.
   APIs.
 - Added contract and architecture tests to keep migrated app/call surfaces from
   regressing back to broad `NodeFacade` imports.
-- Updated architecture, backlog, README, network-flow, project-structure, and
-  service-map documentation for PR5.
+
 - Started PR6 Chat vertical ownership under `lib/features/chat`.
 - Moved `Chat` and `Message` into `features/chat/domain`.
 - Moved `ChatRepository` into `features/chat/infrastructure` and relocated its
@@ -389,15 +495,6 @@ All notable PeerLink application changes should be recorded in this file.
   `lib/ui/state/chat_*` paths.
 - Added an architecture boundary test preventing `features/chat` from importing
   UI implementation code.
-- Updated architecture, refactor-plan, backlog, and project-structure
-  documentation for PR6.
-
-### Verified
-
-- `dart format --output=none --set-exit-if-changed .`
-- `flutter analyze`
-- `flutter test`
-
 
 ## [3.12.1+2026090503] - 2026-09-05
 
@@ -411,21 +508,12 @@ All notable PeerLink application changes should be recorded in this file.
 - Moved main app storage/runtime dependency creation out of `main.dart` and
   updated architecture guardrails to allow that construction only in
   `lib/app/composition`.
-- Updated architecture, backlog, network-flow, README, project-structure, and
-  service-map documentation for the AppCompositionRoot refactor step.
+
 - Extracted initial FCM push callback registration from `UiApp.initState` into
   `AppPushCoordinator`, keeping UI navigation as injected callbacks.
 - Completed PR4 by moving push-open relay polling, deep-link dispatch,
   call-state/CallKit orchestration, lifecycle resume handling, and app badge
   synchronization into app-level coordinators.
-
-### Verified
-
-- `dart format lib/app test/app lib/ui/ui_app.dart lib/main.dart`
-- `flutter analyze`
-- `flutter test test/app/push/app_push_coordinator_test.dart test/app/deep_links/app_deep_link_coordinator_test.dart test/app/calls/app_call_coordinator_test.dart test/app/lifecycle/app_lifecycle_coordinator_test.dart`
-- `flutter test`
-
 
 ## [3.12.0+2026090502] - 2026-09-05
 
@@ -442,15 +530,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Kept the FCM background handler as an explicit background-isolate composition
   root with its own storage lifecycle.
 - Added `test/` to the public source mirror manifest.
-- Updated architecture/service-map/backlog documentation for the completed
-  architecture safety net and explicit storage DI steps.
-
-### Verified
-
-- `dart format --output=none --set-exit-if-changed .`
-- `flutter analyze`
-- `flutter test`
-
 
 ## [3.11.2+2026090501] - 2026-09-05
 
@@ -464,15 +543,6 @@ All notable PeerLink application changes should be recorded in this file.
   the reference to the App Store-prohibited
   `RPSystemBroadcastPickerView.buttonPressed:` API. No local fork is used.
 
-### Verified
-
-- `flutter analyze`
-- `flutter test`
-- `flutter build ios --release --no-codesign`
-- The built iOS application does not contain the
-  `RPSystemBroadcastPickerView.buttonPressed:` string.
-
-
 ## [3.11.1+2026090102] - 2026-09-01
 
 ### Changed
@@ -481,7 +551,6 @@ All notable PeerLink application changes should be recorded in this file.
   responses and retries the snapshot above `effectivePolicyVersion`, so unblock
   does not leave the old `blockedPeerIds` snapshot active after local policy
   version rollback.
-
 
 ## [3.11.0+2026090101] - 2026-09-01
 
@@ -502,7 +571,6 @@ All notable PeerLink application changes should be recorded in this file.
   and imports bootstrap/relay/TURN/push from the public `Server configuration`
   QR payload; site unavailability does not block startup.
 
-
 ## [3.10.2+2026082701] - 2026-08-27
 
 ### Changed
@@ -514,13 +582,6 @@ All notable PeerLink application changes should be recorded in this file.
 - The iOS native push bridge now immediately forwards silent `moderation_policy` payloads to Flutter while the app/engine is alive.
 - App restart no longer shows fullscreen warning/ban again after warning acknowledgement or appeal submission.
 - The client verifies moderation-policy `signedStatus` when `MODERATION_STATUS_SIGNING_PUBLIC_KEY` is set and rejects unsigned/fake moderation events.
-- App documentation is synchronized with the completed App Store UGC/moderation phase.
-
-### Verified
-
-- `dart analyze`
-- `flutter test test/core/runtime/moderation_api_client_test.dart test/ui/state/app_restriction_controller_test.dart test/ui/screens/chat_report_actions_test.dart test/core/runtime/moderation_report_service_test.dart test/core/runtime/moderation_policy_service_test.dart test/core/firebase/firebase_push_payload_test.dart`
-
 
 ## [3.10.1+2026082601] - 2026-08-26
 
@@ -533,8 +594,6 @@ All notable PeerLink application changes should be recorded in this file.
 - UGC reports are now metadata-only: message text/media is not sent to moderators, and the selected message is hidden locally for the reporter.
 - Group-message reports target the message author and send only metadata (`groupId`, message id/type/timestamp), without content.
 - New-client push registration sends a v2 identity binding in the existing `/devices/register` request so the server can bind `peerId` to `signingPub` without an extra request.
-- Documentation was updated for the new moderator UI: reported-user/reporter aggregates with total/direct/group counters plus a general metadata-only report list.
-
 
 ## [3.10.0+2026082401] - 2026-08-24
 
@@ -553,19 +612,11 @@ All notable PeerLink application changes should be recorded in this file.
 - Updated the app version to `3.10.0+2026082401`.
 - Incoming bootstrap/push call invites and push-open handling now check local privacy/block rules before showing calls or notifications.
 
-### Verified
-
-- `flutter analyze`
-- `flutter test test/core/calls/call_service_test.dart test/core/runtime/peer_access_control_service_test.dart test/ui/state/chat_inbound_service_test.dart`
-- `flutter build apk --debug`
-- `flutter build ios --debug --no-codesign`
-
-
 ## [3.9.4+2026082301] - 2026-08-23
 
 ### Changed
 
-- Android release builds now enable R8 minify and resource shrinking; AGP 9+ migration remains a separate backlog task until Flutter/Gradle/plugin compatibility is verified.
+- Android release builds now enable R8 minify and resource shrinking; AGP 9+ compatibility required separate Flutter, Gradle and plugin verification.
 - Call history now shows the current contact name when a contact is saved; without a contact it keeps the short peer id fallback.
 - Incoming accept runtime-enrichment wait was increased to 8 seconds so updated clients can apply bootstrap/TURN metadata before answering a call.
 - Critical call commands (`call_invite`, `call_accept`, `call_reject`, `call_end`) are now duplicated through the direct reliable control payload `__peerlink_call_control_v1__` and also retried by bounded bootstrap-signaling timers.
@@ -580,13 +631,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Fixed Android release calls dropping immediately after answer by adding app-level R8 keep rules for `flutter_webrtc` / native WebRTC classes.
 - Removed unsafe Android `getLocalDescription()` calls from offer/answer guards to avoid native null-SDP crashes right after accepting a call.
 - Fixed network-switch calls looking active after the real media path had died just because channel byte counters kept increasing.
-
-### Verified
-
-- `flutter test test/core/calls`
-- `flutter analyze`
-- `flutter build apk --release`
-
 
 ## [3.9.3+2026082201] - 2026-08-22
 
@@ -603,7 +647,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Made the in-call local self-preview transparent while local video is off and opaque black only while local video is being sent.
 - Throttled open-chat read marking and tightened the bottom threshold to reduce redundant read events while scrolling.
 
-
 ## [3.9.2+2026081501] - 2026-08-15
 
 ### Changed
@@ -615,14 +658,10 @@ All notable PeerLink application changes should be recorded in this file.
 - Fixed self-hosted TURN deployment credentials to use the configured `peerlink` account consistently.
 - Fixed public snapshot validation for changelog entries that include build suffixes.
 
-
 ## [3.9.1] - 2026-08-14
 
 ### Changed
 
-- Cleaned public README files so they reference only files and workflows
-  included in the public source mirror.
-- Moved the AI-authorship notice near the top of the English README.
 - Updated About & Legal Settings UI to separate product version, open-source
   license, version-specific source link, and third-party license action.
 - Added MPL-2.0 source headers to project-authored platform and tooling files.
@@ -661,11 +700,6 @@ All notable PeerLink application changes should be recorded in this file.
 - The app version was moved to the top of the main Settings screen with the existing footer formatting and inter-section spacing.
 - Release version is now `3.8.0+2026081201`.
 
-### Verified
-
-- `dart analyze`
-- `flutter test test/ui/state/chat_group_flow_service_test.dart test/ui/state/chat_inbound_service_test.dart test/core/runtime/storage_service_chat_messages_test.dart`
-
 ## [3.7.6] - 2026-08-12
 
 ### Changed
@@ -681,10 +715,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Android release docs now require checking that the APK contains `lib/*/libsqlite3.so`; `sqlite3_flutter_libs 0.6.0+eol` must not be used without a separate native sqlite migration.
 - iOS Podfile now declares modular headers for `FirebaseMessaging`.
 
-### Verified
-
-- `flutter test test/ui/state/chat_repository_test.dart`
-
 ## [3.7.3] - 2026-08-11
 
 ### Changed
@@ -693,11 +723,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Successful direct fallback for group media discards the pending group payload so the reliable scheduler does not retry an already delivered message.
 - `owner mismatch` during group membership synchronization is treated as terminal for the pending `groupMembers` operation and removed from retry.
 - Resumed relay-media sends now mark a message as sent only after a confirmed relay store receipt.
-
-### Verified
-
-- `flutter test test/ui/state/chat_group_flow_service_test.dart test/ui/state/chat_outgoing_relay_media_resume_service_test.dart`
-- `flutter analyze`
 
 ## [3.7.0] - 2026-08-09
 
@@ -711,12 +736,6 @@ All notable PeerLink application changes should be recorded in this file.
 - When receiving external servers is disabled, incoming push/runtime payloads no longer merge received bootstrap/relay/push/turn servers into local configuration.
 - The receive toggle is available only while local server sharing is enabled; disabling sharing also disables receiving.
 - Android release metadata is now `3.7.0+2026080901`.
-
-### Verified
-
-- Built Android release artifacts: `build/app/outputs/bundle/release/app-release.aab` and `build/app/outputs/flutter-apk/app-release.apk`.
-- `flutter analyze` passes with no issues.
-- APK metadata was checked: `versionName=3.7.0`, `versionCode=2026080901`, release v2 signing is valid.
 
 ## [3.6.6] - 2026-08-06
 
@@ -782,7 +801,7 @@ All notable PeerLink application changes should be recorded in this file.
 ### Fixed
 
 - `RelayMediaRetryCoordinator` no longer treats temporary relay unavailability as a terminal failure for unfinished incoming media; confirmed `not_found` still stops retries.
-- Stale in-progress incoming media placeholders are normalized and resumed through persisted retry state instead of staying stuck in `Получение из relay`.
+- Stale in-progress incoming media placeholders are normalized and resumed through persisted retry state instead of staying stuck in the receiving-from-relay state.
 - Android foreground-service restore was removed, so the app no longer requests `FOREGROUND_SERVICE_DATA_SYNC`.
 - Android debug builds pass after the media restore and forwarding changes.
 
@@ -825,6 +844,19 @@ All notable PeerLink application changes should be recorded in this file.
 - Self-hosted deploy progress, readiness retries, and known deploy errors now use typed events/exceptions and are localized through the app dictionaries instead of hardcoded service text.
 - iOS `Release` local installs now use the `AdHoc` provisioning profile instead of the App Store `iOSProd` profile.
 
+## [3.4.5] - 2026-06-19
+
+### Changed
+
+- Call logs are now written in batches instead of flushing every line, reducing UI-isolate pressure during audio and video calls.
+- Call diagnostics default to errors only; detailed tracing remains available in Settings.
+- Media-flow statistics are polled once per second, and repeated remote-video wait traces are throttled to reduce logging and state churn.
+- ICE restart and renegotiation have a cooldown to avoid tight recovery loops during unstable connections or brief media stalls.
+- Identical call-state updates are suppressed; byte-counter-only changes no longer generate peer-state traces or unnecessary screen rebuilds.
+- Frequent call-media signaling events no longer generate file traces, reducing logging I/O during active calls.
+- Empty synthetic remote streams, unchanged track merges and redundant video-renderer stream assignments no longer generate extra UI work.
+- Fixed a call-startup wiring error that could access controller references before initialization.
+
 ## [3.4.4] - 2026-06-12
 
 ### Changed
@@ -845,7 +877,6 @@ All notable PeerLink application changes should be recorded in this file.
 
 - The app push contract and `push.js` were migrated to a single universal `POST /events/push` endpoint: the client now sends `recipientUserIds`, arbitrary `payload`, optional `notification`, and optional `delivery`, while the server acts as a transport-only fanout layer without dedicated `/events/message`, `/events/call`, or `/events/call-voip` wrappers.
 - `PushApiClient`, `MeshNode`, and `MeshCallPushHelper` were updated to the universal contract so call/message/group/account push flows no longer depend on server-side thin wrappers per event type.
-- Updated `README.md`, `ARCHITECTURE.md`, and `NETWORK_FLOW.md` to document the new transport-only `push.js` model and `/events/push` contract.
 
 ## [3.4.2] - 2026-06-09
 
@@ -854,7 +885,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Continued the call-layer decomposition: connect/timeout/TURN fallback orchestration, control-signal routing, media readiness/recovery, and state-transition helper logic were moved out of `CallService` into dedicated helper modules, reducing `CallService` further to an orchestration/facade role.
 - To reduce the long-standing first-call crash risk after cold start/update, audio-call bootstrap now performs a one-time `audio-only` warm-up before the first real local media capture; speaker routing is also applied only after the local stream is ready.
 - Moved the call-push layer out of `MeshNode` into `lib/core/node/mesh_call_push_helper.dart`, so device-token registration and `/events/call` fanout are no longer mixed into signaling/peer-session orchestration.
-- Updated the architecture documentation to record the new `MeshCallPushHelper` boundary and the current decomposition status of the `mesh_node` / call-runtime layer.
 
 ## [3.4.1] - 2026-06-08
 
@@ -866,7 +896,6 @@ All notable PeerLink application changes should be recorded in this file.
 - Foreground push handling for `message` / `direct_update` / `group_update` now also triggers `pollRelay()` and merges server metadata without forcing a tab switch.
 - Fixed incoming group-chat routing context: group messages now preserve the real sender separately from the chat target via `senderPeerId`, so inbound group handling no longer confuses `groupId` with the sender peer.
 - Added a dedicated emoji-only chat presentation: messages containing only `1-3` emoji are shown larger, without the normal bubble frame, with a lightweight entrance animation.
-- Updated `README.md` and `README_RU.md` to document the new log-level switch, foreground push-triggered relay polling, and the current diagnostic logging behavior.
 
 ## [3.4.0] - 2026-06-08
 
@@ -877,7 +906,7 @@ All notable PeerLink application changes should be recorded in this file.
 - Restored app file logging with filtering: runtime logs now keep only warning/error-level diagnostics, while noisy info/debug messages are no longer written to the log file.
 - Kept log rotation behavior unchanged: active `app.log` still rotates at `1 MB`, archives still use `app_<timestamp>.log`, and only the latest `5` rotated files are retained.
 - Aligned log cleanup behavior across Settings and Storage: the `Clear logs` action now removes both the current log file and rotated log archives, so the `Logs` size on the `Storage` screen matches the cleanup result.
-- Updated `README.md`, `README_RU.md`, and in-app localization strings to reflect the current logging behavior and the new `Clear logs` wording.
+- Updated in-app localization strings for the current logging behavior and the `Clear logs` action.
 
 ## [3.3.4] - 2026-06-08
 
@@ -886,11 +915,11 @@ All notable PeerLink application changes should be recorded in this file.
 - Fixed group/direct event recovery after cold start and reinstall: runtime now also calls `pollRelay()` on startup, on `AppLifecycleState.resumed`, and when connectivity returns, so message recovery no longer depends only on opening the app from a push notification.
 - Fixed incoming relay group envelope routing: `groupId` is no longer lost between `ReliableRelayPollController`, `ReliableInboundProcessor`, and `ChatService`, so group payload is published to the group target instead of the sender peer target.
 - Decomposed `lib/core/security/identity_service.dart`: `IdentityService` is now reduced to an orchestration/facade layer, key-store code moved to `identity_key_store.dart`, membership/update signing moved to `identity_membership_crypto.dart`, and storage/keypair/install-id helpers moved to `identity_storage_support.dart`.
-- Updated `ARCHITECTURE*.md`, `PROJECT_STRUCTURE_RU.md`, and `AI_CONTEXT*.md` to document the current identity/security module split and the rule that storage/signature helper responsibilities must not be collapsed back into `IdentityService`.
+
 - Decomposed `lib/core/runtime/storage_service.dart`: the `StorageService` facade is now reduced to an orchestration layer, while path resolution, migration flow, and media/storage cleanup were moved into `storage_service_paths.dart`, `storage_service_migrations.dart`, and `storage_service_media.dart`.
 - Fully decomposed `lib/core/messaging/reliable_messaging_service.dart`: the reliable messaging layer is now split into the facade `ReliableMessagingService`, `ReliableInboundProcessor`, `ReliableSessionController`, `ReliableRelayPollController`, `ReliablePendingOperationStore`, `ReliableRetryScheduler`, and `ReliableCodec`.
 - Reduced `ReliableMessagingService` to an orchestration/facade layer: poll loop, replay/decode, session/handshake lifecycle, pending persistence/retry, and signature/header builders no longer live in one file.
-- Updated `ARCHITECTURE_RU.md` and `PROJECT_STRUCTURE_RU.md` to document the current modular reliable messaging structure and the responsibilities of the new submodules.
+
 - Disabled global ATS bypass `NSAllowsArbitraryLoads` in `ios/Runner/Info.plist`; manual verification on the current self-hosted stack confirmed working bootstrap/relay/turn connectivity over both domain names and IP endpoints, with correct messaging and call delivery even without that flag.
 - Added missed-call indication in app navigation: the `Calls` tab now shows a badge for new incoming missed calls and clears it after opening the calls screen.
 - Updated app icon badge calculation: it now includes the sum of unread messages and new missed calls (`messages + missed calls`) instead of unread messages only.
@@ -918,8 +947,8 @@ All notable PeerLink application changes should be recorded in this file.
 - Local message/call notifications are now suppressed while the app is active (`AppLifecycleState.resumed`) to remove duplicates over the open chat/call screen.
 - Added deferred iOS VoIP/CallKit bridge events (`call_incoming`/`call_action`): if the Flutter event stream is not yet attached while the app is in background, events are queued and delivered on `onListen`, so accepting a call from the system screen still starts the PeerLink call correctly.
 - Answering a call from system CallKit on iOS now brings the app to foreground via `peerlink://call`, so the user is moved into the PeerLink call screen and WebRTC setup reaches active state faster.
-- Added explicit VoIP push contract documentation in `README_RU.md`: `/devices/register-voip`, `/devices/unregister-voip`, `/events/call-voip`, required APNs headers, and a ready `.env` template for `push.js`.
-- In `push.js` (`/Users/vladimir/peerlink_servers/push.js`), added strict APNs topic validation for `*.voip`, support for request override via `apns.topic`, a clear `invalid_apns_topic` error, and extended `/health` diagnostics (`apnsVoipTopicConfigured`, `apnsUseSandbox`).
+
+- In `push.js` (`push.js`), added strict APNs topic validation for `*.voip`, support for request override via `apns.topic`, a clear `invalid_apns_topic` error, and extended `/health` diagnostics (`apnsVoipTopicConfigured`, `apnsUseSandbox`).
 - VoIP delivery in `push.js` was switched from `fetch` to a native `http2` client to eliminate protocol errors (`Expected HTTP/`, `HPE_INVALID_CONSTANT`); `/events/call` and `/events/call-voip` now return `502 push_send_failed` when all call deliveries fail (`sent=0`, `failed>0`).
 - Increased APNs token wait in `lib/core/firebase/firebase_messaging_service.dart` for iOS/macOS: `_waitForApnsTokenIfNeeded()` now retries `20` times instead of `10`.
 - FCM is now initialized by default on all platforms, including Android and Windows, because the platform gate was removed, so a token is always requested and sent into the push runtime.
@@ -1053,7 +1082,7 @@ All notable PeerLink application changes should be recorded in this file.
   - first-unread positioning now probes real divider/message keys instead of relying on index-ratio fallback around tall failed media placeholders,
   - reply-to-message navigation now uses monotonic smooth scanning instead of visible zig-zag probe jumps,
   - incoming updates in an open chat are auto-read only when the user was already near the bottom.
-- Opening a chat no longer anchors the initial loaded history window or scroll position on old incoming media placeholders that are already in `Ошибка загрузки`.
+- Opening a chat no longer anchors the initial loaded history window or scroll position on old incoming media placeholders that already have a download error.
 - Relay polling now treats `Connection closed before full header was received` as a transient relay failure instead of surfacing the HTTP exception from the fetch path.
 
 ## [2.2.1+1] - 2026-04-21
@@ -1074,16 +1103,13 @@ All notable PeerLink application changes should be recorded in this file.
   - shared blob download/save pipeline for direct and group media,
   - group-specific retry and decrypt steps are now thin adapters over the common restore path,
   - group blob text/avatar decode now reuse the same helper logic.
-- Brought runtime/documentation terminology in line with the shipped architecture:
-  - personal media receive is documented as `direct_blob_ref` + relay blob download only,
-  - removed outdated references that still described legacy direct chunk receive as an active compatibility path,
-  - updated architecture/network/AI-context docs to describe the unified API layer.
+
 - Standardized target-based logging in messaging services (`target=peer:...` / `target=group:...`) for easier debugging.
 
 ### Fixed
 
 - Reduced drift between direct and group media restore implementations by removing duplicated restore logic.
-- Removed stale documentation references to deprecated direct media receive behavior.
+
 - Hardened local media cleanup:
   - internal message removal paths now delete managed media files before dropping message state,
   - incoming delete-for-everyone and cancelled transfer cleanup no longer leave orphaned media behind.
@@ -1092,7 +1118,7 @@ All notable PeerLink application changes should be recorded in this file.
   - bad bootstrap endpoints stop hammering reconnect attempts for the cooldown window,
   - overlapping `setServer()` calls for the same endpoint are coalesced to reduce reconnect storms and UI-impacting timeout noise.
 
-## [Running build hooks...Running build hooks...1.1.5+9] - 2026-04-19
+## [1.1.5+9] - 2026-04-19
 
 ### Changed
 
@@ -1134,8 +1160,7 @@ All notable PeerLink application changes should be recorded in this file.
 - correct
 - fix: dev_commit
 
-
-## [Running build hooks...Running build hooks...1.1.4+8] - 2026-04-18
+## [1.1.4+8] - 2026-04-18
 
 ### Changed
 
@@ -1178,8 +1203,7 @@ All notable PeerLink application changes should be recorded in this file.
 - correct
 - fix: dev_commit
 
-
-## [Running build hooks...Running build hooks...1.1.3+7] - 2026-04-18
+## [1.1.3+7] - 2026-04-18
 
 ### Changed
 
@@ -1223,8 +1247,7 @@ All notable PeerLink application changes should be recorded in this file.
 - correct
 - fix: dev_commit
 
-
-## [Running build hooks...Running build hooks...1.1.2+6] - 2026-04-18
+## [1.1.2+6] - 2026-04-18
 
 ### Changed
 
@@ -1269,8 +1292,7 @@ All notable PeerLink application changes should be recorded in this file.
 - correct
 - fix: dev_commit
 
-
-## [Running build hooks...Running build hooks...1.1.1+5] - 2026-04-18
+## [1.1.1+5] - 2026-04-18
 
 ### Changed
 
@@ -1318,35 +1340,23 @@ All notable PeerLink application changes should be recorded in this file.
 - fix: dev_commit
 - improved stability of tapping a reply to jump to the original message when it is outside the current viewport
 
-
-## [Running build hooks...Running build hooks...1.1.0+4] - 2026-04-17
-
-### Added
-
-- TODO
-
-### Changed
-
-- TODO
-
-### Fixed
-
-- TODO
-
-
-## [Running build hooks...Running build hooks...1.1.0+3] - 2026-04-17
+## [1.1.0+4] - 2026-04-17
 
 ### Added
 
-- TODO
 
 ### Changed
 
-- TODO
+## [1.1.0+3] - 2026-04-17
+
+### Added
+
+
+### Changed
+
 
 ### Fixed
 
-- TODO
 
 The format is intentionally simple and release-oriented.
 
@@ -1356,15 +1366,11 @@ First release tracked under the formal versioning workflow.
 
 ### Added
 
-- Managed application versioning from `pubspec.yaml` as the single source of truth.
-- `tool/bump_version.dart` helper for `patch`, `minor`, `major`, `build`, and `set`.
-- `VERSIONING.md` and `VERSIONING_RU.md`.
-- Release history tracking through `CHANGELOG.md` / `CHANGELOG_RU.md`.
 - Better server diagnostics in Settings for bootstrap, relay, and turn, including availability state and easier cleanup of outdated entries.
 
 ### Changed
 
-- Project documentation now explicitly describes versioning and release bump rules.
+
 - PeerLink version baseline advanced from `1.0.0+1` to `1.0.1+2`.
 - More resilient bootstrap connectivity: the app can keep several bootstrap connections alive and route signaling more reliably when peers are visible on different servers.
 - Faster relay delivery for messages and media:

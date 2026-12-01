@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import '../localization/app_strings.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import 'media_viewer_view.dart';
+import '../widgets/local_media_scope.dart';
 
 class MediaViewerScreen extends StatefulWidget {
   final List<Message> mediaMessages;
@@ -113,10 +114,28 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
           itemBuilder: (context, index) {
             final media = widget.mediaMessages[index];
             if (media.isImage) {
-              return MediaImageViewer(message: media);
+              return ReadyLocalMedia(
+                paths: [media.localFilePath, media.thumbnailPath],
+                builder: (paths) => MediaImageViewer(
+                  message: Message.fromJson({
+                    ...media.toJson(),
+                    'localFilePath': paths[0],
+                    'thumbnailPath': paths[1],
+                  }),
+                ),
+              );
             }
             if (media.isVideo) {
-              return MediaVideoPage(message: media);
+              return ReadyLocalMedia(
+                paths: [media.localFilePath],
+                builder: (paths) => MediaVideoPage(
+                  key: ValueKey(paths[0]),
+                  message: Message.fromJson({
+                    ...media.toJson(),
+                    'localFilePath': paths[0],
+                  }),
+                ),
+              );
             }
             return Center(
               child: Text(

@@ -76,6 +76,28 @@ class ChatSafetyService {
       .toList(growable: false);
 
   Message? visiblePreview(Chat chat) {
+    // Use the first visible unread item when it is present in the loaded window.
+    if (chat.unreadCount > 0) {
+      Message? first;
+      for (final message in chat.messages) {
+        if (!message.incoming ||
+            message.isRead ||
+            !isMessageVisible(chat, message)) {
+          continue;
+        }
+        if (first == null || message.timestamp.isBefore(first.timestamp)) {
+          first = message;
+        }
+      }
+      if (first != null) return first;
+      final cached = chat.previewMessage;
+      if (cached != null &&
+          cached.incoming &&
+          !cached.isRead &&
+          isMessageVisible(chat, cached)) {
+        return cached;
+      }
+    }
     for (final message in chat.messages.reversed) {
       if (isMessageVisible(chat, message)) return message;
     }

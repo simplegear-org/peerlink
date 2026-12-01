@@ -8,16 +8,24 @@ import 'dart:typed_data';
 
 import 'package:peerlink/core/messaging/reliable_messaging_service.dart';
 import 'package:peerlink/core/node/node_facade.dart';
+import 'package:peerlink/core/node/node_capability_apis.dart';
 import 'package:peerlink/core/relay/relay_models.dart';
 import 'package:peerlink/features/profile/application/profile_transport.dart';
 
 class ProfileAvatarNodeAdapter implements ProfileTransport {
-  final NodeFacade _facade;
+  final IdentityApi identity;
+  final MessagingApi messaging;
 
-  const ProfileAvatarNodeAdapter(this._facade);
+  const ProfileAvatarNodeAdapter(NodeFacade facade)
+    : identity = facade,
+      messaging = facade;
+  const ProfileAvatarNodeAdapter.ports({
+    required this.identity,
+    required this.messaging,
+  });
 
   @override
-  String get peerId => _facade.peerId;
+  String get peerId => identity.peerId;
 
   @override
   Future<String> uploadBlob({
@@ -28,7 +36,7 @@ class ProfileAvatarNodeAdapter implements ProfileTransport {
     required Uint8List bytes,
     String? blobId,
   }) {
-    return _facade.uploadBlob(
+    return messaging.uploadBlob(
       scopeKind: scopeKind,
       targetId: targetId,
       fileName: fileName,
@@ -40,7 +48,7 @@ class ProfileAvatarNodeAdapter implements ProfileTransport {
 
   @override
   Future<RelayBlobDownload> downloadBlob(String blobId) {
-    return _facade.downloadBlob(blobId);
+    return messaging.downloadBlob(blobId);
   }
 
   @override
@@ -49,6 +57,6 @@ class ProfileAvatarNodeAdapter implements ProfileTransport {
     required String kind,
     required String text,
   }) {
-    return _facade.sendControlMessage(peerId, kind: kind, text: text);
+    return messaging.sendControlMessage(peerId, kind: kind, text: text);
   }
 }

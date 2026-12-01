@@ -1,4 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:peerlink/core/calls/call_local_media_controller.dart';
 import 'package:peerlink/core/calls/call_media_stream_controller.dart';
@@ -173,6 +175,60 @@ class _NoopSignalingService implements SignalingService {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  test(
+    'automatic speaker restore prefers existing Bluetooth or wired output',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      const channel = MethodChannel('FlutterWebRTC.Method');
+      final methods = <MethodCall>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        methods.add(call);
+        return null;
+      });
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+      final controller = CallLocalMediaController(
+        mediaStreamController: _FakeMediaStreamController(),
+        log: (_) {},
+        onMediaTypeChanged: (_) {},
+        getPeer: () => null,
+        getPeerId: () => null,
+        getCallId: () => null,
+        getMediaType: () => CallMediaType.audio,
+        setMediaType: (_) {},
+        getLocalVideoTrackAttached: () => false,
+        getVideoSendSender: () => null,
+        getVideoSendTransceiver: () => null,
+        getVideoReceiveTransceiver: () => null,
+        ensureVideoTransceiversReady: () async => false,
+        requestRenegotiation: (_) async {},
+        sendVideoState:
+            ({required enabled, required peerId, required callId}) async {},
+        cancelVideoUplinkFallback: () {},
+        videoController: _FakeVideoController(),
+      );
+      await controller.applySpeakerOn(true, preserveExternalRoute: true);
+      await controller.applySpeakerOn(false, preserveExternalRoute: true);
+      expect(
+        methods.where(
+          (call) => call.method == 'enableSpeakerphoneButPreferBluetooth',
+        ),
+        hasLength(1),
+      );
+      expect(
+        methods
+            .where((call) => call.method == 'enableSpeakerphone')
+            .single
+            .arguments,
+        {'enable': false},
+      );
+    },
+  );
   group('CallLocalMediaController', () {
     test('setMuted delegates to media stream controller', () async {
       final mediaStreamController = _FakeMediaStreamController();

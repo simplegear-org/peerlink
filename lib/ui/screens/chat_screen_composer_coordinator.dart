@@ -86,6 +86,10 @@ class ChatScreenComposerCoordinator {
   }
 
   Future<void> send() async {
+    if (!controller().networkReady) {
+      showPlaceholder(context().strings.offline);
+      return;
+    }
     if (isGroupChat() && !isCurrentUserInGroup()) {
       if (isMounted() && context().mounted) {
         ScaffoldMessenger.of(context()).showSnackBar(

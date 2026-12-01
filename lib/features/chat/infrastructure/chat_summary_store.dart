@@ -18,8 +18,36 @@ abstract class ChatSummaryStore {
   Future<int> unreadMessagesCount();
 }
 
-class ChatDatabaseSummaryStore implements ChatSummaryStore {
+/// Atomic, conservative repair; implementations without cross-store evidence
+/// must leave the record untouched.
+abstract interface class SelfDirectSummaryRepair {
+  Future<bool> deleteEmptySelfDirectSummary(String localPeerId);
+}
+
+abstract interface class BoundedChatSummaryStore {
+  Future<Map<String, dynamic>?> getBounded(String peerId, int maxBytes);
+}
+
+class ChatDatabaseSummaryStore
+    implements
+        ChatSummaryStore,
+        SelfDirectSummaryRepair,
+        BoundedChatSummaryStore {
   const ChatDatabaseSummaryStore();
+
+  @override
+  Future<Map<String, dynamic>?> getBounded(String peerId, int maxBytes) =>
+      ChatDatabaseService.runWithRecovery(
+        (database) => database.getBoundedChatSummary(peerId, maxBytes),
+        operation: 'boundedChatSummary',
+      );
+
+  @override
+  Future<bool> deleteEmptySelfDirectSummary(String localPeerId) =>
+      ChatDatabaseService.runWithRecovery(
+        (database) => database.deleteEmptySelfDirectSummary(localPeerId),
+        operation: 'repairEmptySelfDirectSummary',
+      );
 
   @override
   Future<List<Map<String, dynamic>>> loadAll() {
@@ -55,16 +83,9 @@ class ChatDatabaseSummaryStore implements ChatSummaryStore {
 
   @override
   Future<int> unreadMessagesCount() async {
-    final summaries = await loadAll();
-    return summaries.fold<int>(0, (sum, summary) {
-      final value = summary['unreadCount'];
-      if (value is int) {
-        return sum + value;
-      }
-      if (value is num) {
-        return sum + value.toInt();
-      }
-      return sum + (int.tryParse(value?.toString() ?? '') ?? 0);
-    });
+    return ChatDatabaseService.runWithRecovery(
+      (database) => database.unreadMessagesCount(),
+      operation: 'unreadMessagesCount',
+    );
   }
 }

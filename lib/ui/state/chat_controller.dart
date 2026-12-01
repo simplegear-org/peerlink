@@ -6,11 +6,13 @@
 
 import 'dart:async';
 import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
-import 'dart:typed_data';
-
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 import '../../core/messaging/chat_service.dart';
+import 'package:peerlink/core/security/group_key_delivery.dart';
+import 'package:peerlink/features/chat/application/chat_draft_store.dart';
+export 'package:peerlink/features/chat/application/chat_draft_store.dart';
 import '../../core/notification/notification_service.dart';
 import '../../core/runtime/app_file_logger.dart';
 import '../../core/runtime/moderation_report_models.dart';
@@ -29,6 +31,7 @@ import 'package:peerlink/features/chat/application/chat_direct_lifecycle_service
 import 'package:peerlink/features/chat/application/chat_groups_api.dart';
 import 'package:peerlink/features/chat/application/chat_history_api.dart';
 import 'package:peerlink/features/chat/application/chat_inbound_service.dart';
+import 'package:peerlink/features/chat/application/chat_list_read_model.dart';
 import 'package:peerlink/features/chat/application/chat_inbound_subscription_coordinator.dart';
 import 'package:peerlink/features/chat/application/chat_media_api.dart';
 import 'package:peerlink/features/chat/application/chat_messages_api.dart';
@@ -41,6 +44,8 @@ import 'package:peerlink/features/chat/application/chat_summary_service.dart';
 class ChatController with WidgetsBindingObserver {
   static int _lastGeneratedMessageId = 0;
   final ChatRuntimeApi runtime;
+  final bool Function()? isNetworkReady;
+  bool _networkAttached = false;
   late final ChatOutboundCodec _outboundCodec;
   late final ChatSummaryService _chatSummaryService;
   late final ChatControllerLifecycleService _lifecycleService;
@@ -55,14 +60,17 @@ class ChatController with WidgetsBindingObserver {
   late final ChatHistoryApi _historyApi;
   late final ChatCleanupApi _cleanupApi;
   late final ChatSafetyApi _safetyApi;
+  late final ChatListReadModel _chatListReadModel;
 
   final Map<String, Chat> chats = {};
+  final drafts = ChatDraftStore();
   final Map<String, ChatConnectionStatus> _connectionStatus = {};
   final Map<String, String?> _connectionErrors = {};
   final _connectionStatusController = StreamController<String>.broadcast();
   final _messageUpdatesController = StreamController<String>.broadcast();
   final _newMessageNotificationController =
       StreamController<ChatMessage>.broadcast();
+  final ValueNotifier<int> _unreadMessagesCount = ValueNotifier<int>(0);
   final void Function(int unreadCount)? _onUnreadBadgeCountChanged;
 
   ChatController(
@@ -71,6 +79,8 @@ class ChatController with WidgetsBindingObserver {
     required ProfileInboundHandler avatarService,
     required ChatControllerDependenciesFactory dependenciesFactory,
     void Function(int unreadCount)? onUnreadBadgeCountChanged,
+    bool observeAppLifecycle = true,
+    this.isNetworkReady,
   }) : _onUnreadBadgeCountChanged = onUnreadBadgeCountChanged {
     final dependencies = dependenciesFactory(
       runtime: runtime,
@@ -104,33 +114,51 @@ class ChatController with WidgetsBindingObserver {
     _lifecycleService = mediaLifecycle.lifecycleService;
     _cleanupApi = mediaLifecycle.cleanupApi;
     _safetyApi = safety.safetyApi;
+    _chatListReadModel = ChatListReadModel(
+      chats: () => chats.values,
+      isChatVisible: _safetyApi.isChatVisible,
+      visiblePreview: _safetyApi.visiblePreview,
+    );
     _inboundSubscriptionCoordinator =
         mediaLifecycle.inboundSubscriptionCoordinator;
-    WidgetsBinding.instance.addObserver(this);
+
     _startupReady = Future.wait(<Future<void>>[
       _loadChats(),
       _historyApi.initializeGroupKeys(),
     ]);
     _syncBadgeCount();
     _inboundSubscriptionCoordinator.start();
+    if (observeAppLifecycle) attachNetwork();
+  }
+
+  bool get networkReady => isNetworkReady?.call() ?? true;
+
+  void attachNetwork() {
+    if (_networkAttached) return;
+    _networkAttached = true;
+    final binding = WidgetsBinding.instance;
+    binding.addObserver(this);
+    _setForeground(binding.lifecycleState == AppLifecycleState.resumed);
     _lifecycleService.start();
-    unawaited(_pollRelayAfterStartupReady());
   }
 
-  Future<void> _waitUntilStartupReady() {
+  /// Completes after local chat summaries and group-key state are restored.
+  /// It intentionally never waits for relay, bootstrap, TURN or presence.
+  Future<void> waitUntilLocalReady() {
     return _startupReady;
-  }
-
-  Future<void> _pollRelayAfterStartupReady() async {
-    await _startupReady;
-    await runtime.pollRelay();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _setForeground(state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) {
       _lifecycleService.handleAppResumed();
     }
+  }
+
+  void _setForeground(bool foreground) {
+    _historyApi.setExternalReadsAllowed(foreground);
+    _lifecycleService.setForeground(foreground);
   }
 
   Future<void> _loadChats() async {
@@ -165,6 +193,9 @@ class ChatController with WidgetsBindingObserver {
     return _chatContactsService.resolveChatName(peerId, fallback: fallback);
   }
 
+  String peerDisplayName(String peerId) =>
+      _chatContactsService.resolveChatName(peerId);
+
   Chat _ensureChat(String peerId, {String? fallbackName}) {
     return _directLifecycleService.ensureChat(
       peerId,
@@ -175,6 +206,17 @@ class ChatController with WidgetsBindingObserver {
   Future<void> ensureChatLoaded(String peerId) async {
     await _historyApi.ensureChatLoaded(peerId);
   }
+
+  Future<void> reconcileGroupMessages(String groupId) async {
+    await waitUntilLocalReady();
+    await _historyApi.reconcileExternalSummaries(groupId: groupId);
+  }
+
+  Future<void> drainGroupKeyAcknowledgements(DateTime deadline) =>
+      _groupsApi.drainKeyAcknowledgements(deadline);
+
+  void refreshGroupKeyProjection(String groupId) =>
+      _notifyMessageUpdated(groupId);
 
   Future<void> _rememberOutgoingRelayMediaState(
     OutgoingRelayMediaState state,
@@ -271,6 +313,12 @@ class ChatController with WidgetsBindingObserver {
     return _groupsApi.isGroupDeletePayload(text);
   }
 
+  Future<KeyDeliveryProgress> groupKeyDeliveryProgress(String groupId) =>
+      _groupsApi.deliveryProgress(groupId);
+
+  Future<void> manuallyRotateGroupKey(String groupId) =>
+      _groupsApi.rotateCurrentKey(groupId);
+
   Future<void> _rotateGroupKey(
     Chat groupChat, {
     required List<String> recipients,
@@ -332,6 +380,9 @@ class ChatController with WidgetsBindingObserver {
   Stream<String> get connectionStatusStream =>
       _connectionStatusController.stream;
   Stream<String> get messageUpdatesStream => _messageUpdatesController.stream;
+  ChatListReadModel get chatListReadModel => _chatListReadModel;
+  ValueListenable<int> get unreadMessagesCountListenable =>
+      _unreadMessagesCount;
   String get localPeerId => runtime.peerId;
 
   ChatConnectionStatus connectionStatus(String peerId) =>
@@ -344,7 +395,11 @@ class ChatController with WidgetsBindingObserver {
   }
 
   void _syncBadgeCount() {
-    _messagesApi.syncBadgeCount();
+    final unreadCount = unreadMessagesCount();
+    if (_unreadMessagesCount.value != unreadCount) {
+      _unreadMessagesCount.value = unreadCount;
+    }
+    _onUnreadBadgeCountChanged?.call(unreadCount);
   }
 
   String _nextLocalMessageId() {
@@ -442,6 +497,14 @@ class ChatController with WidgetsBindingObserver {
     );
   }
 
+  Future<void> setGroupAdministrators({
+    required String groupId,
+    required List<String> administratorPeerIds,
+  }) => _groupsApi.setGroupAdministrators(
+    groupId: groupId,
+    administratorPeerIds: administratorPeerIds,
+  );
+
   Future<void> renameGroupChat({
     required String groupId,
     required String newName,
@@ -465,6 +528,7 @@ class ChatController with WidgetsBindingObserver {
     required String fileName,
     Uint8List? fileBytes,
     String? filePath,
+    Future<String>? preparingFilePath,
     int? fileSizeBytes,
     String? mimeType,
     Message? replyTo,
@@ -477,6 +541,7 @@ class ChatController with WidgetsBindingObserver {
       fileName: fileName,
       fileBytes: fileBytes,
       filePath: filePath,
+      preparingFilePath: preparingFilePath,
       fileSizeBytes: fileSizeBytes,
       mimeType: mimeType,
       replyTo: replyTo,
@@ -543,6 +608,9 @@ class ChatController with WidgetsBindingObserver {
   }
 
   List<Message> visibleMessages(Chat chat) => _safetyApi.visibleMessages(chat);
+
+  bool isMessageVisible(Chat chat, Message message) =>
+      _safetyApi.isMessageVisible(chat, message);
 
   Message? visiblePreview(Chat chat) => _safetyApi.visiblePreview(chat);
 
@@ -743,6 +811,12 @@ class ChatController with WidgetsBindingObserver {
   }
 
   void _notifyMessageUpdated(String peerId) {
+    // UI-PERF moved the navigation badge off the UiApp root rebuild path.
+    // Every message mutation that changes a chat summary must therefore publish
+    // the unread aggregate explicitly; otherwise the list can be correct while
+    // the bottom-navigation badge stays stale.
+    _syncBadgeCount();
+    _chatListReadModel.update(peerId);
     _messageUpdatesController.add(peerId);
   }
 
@@ -752,6 +826,7 @@ class ChatController with WidgetsBindingObserver {
   }
 
   Future<void> dispose() async {
+    drafts.clear();
     WidgetsBinding.instance.removeObserver(this);
     _mediaApi.dispose();
     await _inboundSubscriptionCoordinator.dispose();
@@ -759,6 +834,8 @@ class ChatController with WidgetsBindingObserver {
     await _connectionStatusController.close();
     await _messageUpdatesController.close();
     await _newMessageNotificationController.close();
+    _chatListReadModel.dispose();
+    _unreadMessagesCount.dispose();
   }
 
   Stream<List<String>> get discoveredPeersStream =>
@@ -1163,7 +1240,7 @@ final class _ChatControllerLifecyclePort implements ChatLifecyclePort {
 
   @override
   Future<void> waitUntilReady() {
-    return _controller._waitUntilStartupReady();
+    return _controller.waitUntilLocalReady();
   }
 }
 

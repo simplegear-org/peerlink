@@ -14,7 +14,7 @@ class SettingsProfilePeerMetadataStore implements ProfilePeerMetadataStore {
   SettingsProfilePeerMetadataStore({required StorageService storage})
     : _settings = storage.getSettings();
 
-  final SecureStorageBox _settings;
+  final ApplicationStateBox _settings;
 
   @override
   int usernameUpdatedAtMs(String peerId) {
@@ -26,15 +26,8 @@ class SettingsProfilePeerMetadataStore implements ProfilePeerMetadataStore {
 
   @override
   Future<void> saveUsernameUpdatedAtMs(String peerId, int updatedAtMs) async {
-    final raw = _settings.get(_usernameUpdatedAtKey);
-    final updates = <String, dynamic>{};
-    if (raw is Map) {
-      for (final entry in raw.entries) {
-        final key = '${entry.key}'.trim();
-        if (key.isNotEmpty) updates[key] = entry.value;
-      }
-    }
-    updates[peerId] = updatedAtMs;
-    await _settings.put(_usernameUpdatedAtKey, updates);
+    await _settings.updateBoundedPaths([
+      [_usernameUpdatedAtKey, peerId],
+    ], (_) => [updatedAtMs]);
   }
 }

@@ -144,7 +144,7 @@ class _SwipeDeleteTileState extends State<SwipeDeleteTile> {
                 borderRadius: widget.borderRadius,
                 onTap: _handleTap,
                 onLongPress: widget.onLongPress,
-                child: widget.foreground,
+                child: RepaintBoundary(child: widget.foreground),
               ),
             ),
           ),

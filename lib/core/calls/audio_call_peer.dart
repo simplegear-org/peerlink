@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import '../runtime/app_file_logger.dart';
+import '../runtime/structured_diagnostic.dart';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
@@ -37,6 +39,7 @@ import 'call_video_state.dart';
 import 'call_runtime_logger.dart';
 
 class AudioCallPeer {
+  final DiagnosticContext diagnosticContext;
   final SignalingService _signaling;
   final TurnAllocator? _turnAllocator;
   final void Function(TransportMode mode) _onConnected;
@@ -100,6 +103,7 @@ class AudioCallPeer {
       _mediaStreamController.remoteStreamIsSynthetic;
 
   AudioCallPeer({
+    DiagnosticContext? diagnosticContext,
     required String localPeerId,
     required SignalingService signaling,
     required TurnAllocator? turnAllocator,
@@ -119,7 +123,8 @@ class AudioCallPeer {
     bool Function()? hasLocalVideoForFlipOverride,
     Future<bool> Function()? canExecuteCameraFlipOverride,
     Future<void> Function()? performCameraFlipOverride,
-  }) : _signaling = signaling,
+  }) : diagnosticContext = diagnosticContext ?? AppFileLogger.newContext,
+       _signaling = signaling,
        _turnAllocator = turnAllocator,
        _onConnected = onConnected,
        _onMediaFlow = onMediaFlow,
@@ -191,7 +196,18 @@ class AudioCallPeer {
       getIceConnected: () => _iceConnected,
       getRemoteTrackSeen: () => _remoteTrackSeen,
       getRemoteAudioFlowSeen: () => _remoteAudioFlowSeen,
-      onConnected: _onConnected,
+      onConnected: (mode) {
+        // Android AudioSwitch starts again when the remote audio track arrives
+        // and can discard an earlier pending route selection.
+        unawaited(
+          _localMediaController.applySpeakerOn(_speakerOn).catchError((
+            Object error,
+          ) {
+            _log('audio:connected route failed category=${error.runtimeType}');
+          }),
+        );
+        _onConnected(mode);
+      },
       armMediaFlowFallback: () => _mediaFlowController.armMediaFlowFallback(),
     );
     _mediaFlowController = CallMediaFlowController(
@@ -404,6 +420,7 @@ class AudioCallPeer {
       runRenegotiation: _negotiationController.runRenegotiation,
     );
     _peerEventController = CallPeerEventController(
+      diagnosticContext: this.diagnosticContext,
       signaling: _signaling,
       turnAllocator: _turnAllocator,
       mediaStreamController: _mediaStreamController,
@@ -444,6 +461,7 @@ class AudioCallPeer {
       },
     );
     _peerSessionController = CallPeerSessionController(
+      diagnosticContext: this.diagnosticContext,
       signaling: _signaling,
       videoState: _videoState,
       log: _log,
@@ -594,18 +612,22 @@ class AudioCallPeer {
     required TransportMode mode,
     required CallMediaType mediaType,
   }) async {
-    await _peerSessionController.startOutgoing(
-      peerId: peerId,
-      callId: callId,
-      mode: mode,
-      mediaType: mediaType,
+    await diagnosticContext.run(
+      () => _peerSessionController.startOutgoing(
+        peerId: peerId,
+        callId: callId,
+        mode: mode,
+        mediaType: mediaType,
+      ),
     );
   }
 
   Future<void> handleSignal(SignalingMessage message) async {
-    await _serializeSignalingTransition(
-      label: 'peer-signal:${message.type}',
-      action: () => _peerSessionController.handleSignal(message),
+    await diagnosticContext.run(
+      () => _serializeSignalingTransition(
+        label: 'peer-signal:${message.type}',
+        action: () => _peerSessionController.handleSignal(message),
+      ),
     );
   }
 
@@ -614,13 +636,31 @@ class AudioCallPeer {
     await _localMediaController.setMuted(muted);
   }
 
-  Future<void> setSpeakerOn(bool enabled) async {
+  Future<void> setSpeakerOn(
+    bool enabled, {
+    bool preserveExternalRoute = false,
+  }) async {
     _speakerOn = enabled;
-    await _localMediaController.setSpeakerOn(enabled);
+    await diagnosticContext.trace(
+      DiagnosticEventCode.callAudioRoute,
+      DiagnosticComponent.calls,
+      DiagnosticStage.media,
+      () => _localMediaController.setSpeakerOn(
+        enabled,
+        preserveExternalRoute: preserveExternalRoute,
+      ),
+      classify: (_) => DiagnosticReason.audioRouteUnavailable,
+    );
   }
 
   Future<void> flipCamera() async {
-    await _cameraFlipController.flipCamera();
+    await diagnosticContext.trace(
+      DiagnosticEventCode.callCamera,
+      DiagnosticComponent.calls,
+      DiagnosticStage.media,
+      () => _cameraFlipController.flipCamera(),
+      classify: (_) => DiagnosticReason.cameraUnavailable,
+    );
   }
 
   Future<CallMediaType> toggleVideo() async {
@@ -643,8 +683,14 @@ class AudioCallPeer {
       'mediaType:update next=${next.name} reason="$reason" '
       'snapshot=${_callRuntimeSnapshot()}',
     );
-    await _localMediaController.setLocalVideoEnabled(
-      next == CallMediaType.video,
+    await diagnosticContext.trace(
+      DiagnosticEventCode.callCamera,
+      DiagnosticComponent.calls,
+      DiagnosticStage.media,
+      () => _localMediaController.setLocalVideoEnabled(
+        next == CallMediaType.video,
+      ),
+      classify: (_) => DiagnosticReason.cameraUnavailable,
     );
   }
 
@@ -663,6 +709,16 @@ class AudioCallPeer {
   }
 
   Future<void> dispose() async {
+    await diagnosticContext.trace(
+      DiagnosticEventCode.callTeardown,
+      DiagnosticComponent.calls,
+      DiagnosticStage.cleanup,
+      _dispose,
+      classify: (_) => DiagnosticReason.teardownFailed,
+    );
+  }
+
+  Future<void> _dispose() async {
     _cameraFlipController.clear();
     _recoveryCoordinator.dispose();
     await _mediaStreamController.disposeLocalStream();

@@ -11,6 +11,8 @@ import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 import 'package:cryptography/cryptography.dart';
 
 import '../runtime/app_file_logger.dart';
+import '../messaging/inbound_execution.dart';
+import '../runtime/structured_diagnostic.dart';
 import '../security/identity_service.dart';
 import '../turn/turn_server_config.dart';
 
@@ -48,11 +50,13 @@ class PushAccessPolicySyncResult {
   final bool ok;
   final bool stale;
   final int? policyVersion;
+  final String? snapshotHash;
 
   const PushAccessPolicySyncResult({
     required this.ok,
     required this.stale,
     required this.policyVersion,
+    this.snapshotHash,
   });
 
   factory PushAccessPolicySyncResult.fromJson(Map<String, dynamic> json) {
@@ -64,21 +68,25 @@ class PushAccessPolicySyncResult {
       ok: json['ok'] == true,
       stale: json['stale'] == true,
       policyVersion: version,
+      snapshotHash: json['snapshotHash']?.toString(),
     );
   }
 }
 
 class PushApiClient {
   static const _connectTimeout = Duration(seconds: 10);
-  static const _requestTimeout = Duration(seconds: 20);
   static const Set<String> _allowedPaths = <String>{
     '/devices/register',
     '/devices/unregister',
     '/devices/access-policy',
+    '/devices/self-check',
     '/events/push',
   };
 
-  PushApiClient();
+  final Duration _requestTimeout;
+
+  PushApiClient({Duration requestTimeout = const Duration(seconds: 20)})
+    : _requestTimeout = requestTimeout;
 
   Future<void> registerDevice({
     required Uri baseUri,
@@ -148,6 +156,41 @@ class PushApiClient {
       'userId': userId,
       'deviceId': deviceId,
       'token': token,
+    }, bearerToken: bearerToken);
+  }
+
+  Future<void> requestEncryptedSelfCheck({
+    required Uri baseUri,
+    required IdentityService identity,
+    required String token,
+    required String messageProvider,
+    required String checkId,
+    required String ephemeralPublicKey,
+    required String ciphertext,
+    required int expiresAt,
+    String? bearerToken,
+  }) async {
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final requestId = _requestId('self-check');
+    final provider = messageProvider.trim().toLowerCase();
+    final payloadToSign =
+        '$requestId|${identity.nodeId}|${identity.deviceId}|'
+        '$token|$provider|$checkId|$ephemeralPublicKey|$ciphertext|$expiresAt|$ts';
+    final sig = await _sign(identity, payloadToSign);
+    await _postJson(baseUri, '/devices/self-check', <String, dynamic>{
+      'id': requestId,
+      'from': identity.nodeId,
+      'ts': ts,
+      'sig': sig,
+      'signingPub': base64Encode(identity.signingPublicKey.bytes),
+      'userId': identity.nodeId,
+      'deviceId': identity.deviceId,
+      'token': token,
+      'messageProvider': provider,
+      'checkId': checkId,
+      'ephemeralPublicKey': ephemeralPublicKey,
+      'ciphertext': ciphertext,
+      'expiresAt': expiresAt,
     }, bearerToken: bearerToken);
   }
 
@@ -323,14 +366,21 @@ class PushApiClient {
     if (!_allowedPaths.contains(path)) {
       throw ArgumentError.value(path, 'path', 'unsupported push endpoint');
     }
+    final execution = InboundExecution.current;
+    execution?.check(network: true);
     final uri = baseUri.resolve(path);
     _logOutgoingPush(uri: uri, path: path, payload: payload);
     final client = HttpClient();
-    if (uri.scheme.toLowerCase() == 'https') {
-      client.badCertificateCallback = (cert, host, port) => host == uri.host;
-    }
+    final detach = execution?.cancellation.listen(
+      () => client.close(force: true),
+    );
     try {
-      final request = await client.postUrl(uri).timeout(_connectTimeout);
+      final request = await client
+          .postUrl(uri)
+          .timeout(
+            execution?.networkTimeout(_connectTimeout) ?? _connectTimeout,
+          );
+      execution?.check(network: true);
       request.headers.contentType = ContentType.json;
       final normalizedBearer = bearerToken?.trim();
       if (normalizedBearer != null && normalizedBearer.isNotEmpty) {
@@ -340,16 +390,30 @@ class PushApiClient {
         );
       }
       request.write(jsonEncode(payload));
-      final response = await request.close().timeout(_requestTimeout);
-      final body = await utf8.decodeStream(response);
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw HttpException(
-          'push api status=${response.statusCode} path=$path body=${body.substring(0, body.length > 400 ? 400 : body.length)}',
-          uri: uri,
-        );
+      Future<String> readResponse() async {
+        final response = await request.close();
+        final body = await utf8.decodeStream(response);
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw HttpException(
+            'push api status=${response.statusCode} path=$path',
+            uri: uri,
+          );
+        }
+        return body;
       }
-      return body;
+
+      return await AppFileLogger.context.trace(
+        DiagnosticEventCode.pushHttpResponse,
+        DiagnosticComponent.runtime,
+        DiagnosticStage.read,
+        () {
+          final timeout =
+              execution?.networkTimeout(_requestTimeout) ?? _requestTimeout;
+          return readResponse().timeout(timeout);
+        },
+      );
     } finally {
+      detach?.call();
       client.close(force: true);
     }
   }
@@ -494,24 +558,13 @@ class PushApiClient {
     required String path,
     required Map<String, dynamic> payload,
   }) {
-    final safePayload = Map<String, dynamic>.from(payload);
-    if (safePayload.containsKey('sig')) {
-      safePayload['sig'] = '<redacted>';
-    }
-    if (safePayload.containsKey('signingPub')) {
-      safePayload['signingPub'] = '<redacted>';
-    }
-    final encoded = jsonEncode(safePayload);
-    final truncated = encoded.length > 4000
-        ? '${encoded.substring(0, 4000)}...(truncated)'
-        : encoded;
-    developer.log(
-      '[push][outgoing] path=$path url=${uri.toString()} payload=$truncated',
-      name: 'PushApiClient',
-    );
-    AppFileLogger.log(
-      '[push][outgoing] path=$path url=${uri.toString()} payload=$truncated',
-      name: 'PushApiClient',
-    );
+    // Push payloads may contain FCM/APNs tokens, signed metadata and user
+    // content. Diagnostics must expose only schema-level information.
+    final fields = payload.keys.toList(growable: false)..sort();
+    final summary =
+        'path=$path host=${uri.host} fields=${fields.join(',')} '
+        'payloadBytes=${utf8.encode(jsonEncode(payload)).length}';
+    developer.log('[push][outgoing] $summary', name: 'PushApiClient');
+    AppFileLogger.log('[push][outgoing] $summary', name: 'PushApiClient');
   }
 }

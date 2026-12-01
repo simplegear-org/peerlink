@@ -20,6 +20,7 @@ import 'package:peerlink/features/settings/application/settings_read_model_servi
 import 'package:peerlink/features/settings/application/settings_server_config_service.dart';
 import 'package:peerlink/features/settings/application/settings_storage_maintenance_service.dart';
 import 'package:peerlink/core/runtime/peer_access_control_service.dart';
+import 'package:peerlink/features/notifications/application/notification_preview_preferences.dart';
 
 class SettingsControllerDependencies {
   const SettingsControllerDependencies({
@@ -34,6 +35,7 @@ class SettingsControllerDependencies {
     required this.accountMembershipService,
     required this.accessControl,
     required this.termsAcceptance,
+    this.notificationPreview,
     required this.contactDisplayName,
   });
 
@@ -48,6 +50,7 @@ class SettingsControllerDependencies {
   final SettingsAccountMembershipService accountMembershipService;
   final PeerAccessControlService accessControl;
   final TermsAcceptanceService termsAcceptance;
+  final NotificationPreviewPreferences? notificationPreview;
   final String Function(String peerId, {String? fallback}) contactDisplayName;
 }
 

@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:peerlink/core/runtime/storage_service.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import 'package:peerlink/features/chat/infrastructure/chat_repository.dart';
+import 'package:peerlink/features/chat/infrastructure/chat_database.dart';
 
 void main() {
   late Directory root;
@@ -101,5 +102,30 @@ void main() {
     expect(peerA.single['text'], 'from peer-a');
     expect(peerB, hasLength(1));
     expect(peerB.single['text'], 'from peer-b');
+  });
+
+  test('bounds durable delivered-envelope ledger in SQLite', () async {
+    final storage = StorageService();
+    await storage.initForTesting(rootDirectory: root);
+    final ids = List<String>.generate(10000, (index) => 'envelope-$index');
+
+    await ChatDatabaseService.instance.markDeliveredEnvelopes(ids);
+
+    expect(
+      await ChatDatabaseService.instance.containsDeliveredEnvelope(
+        'envelope-0',
+      ),
+      isFalse,
+    );
+    expect(
+      await ChatDatabaseService.instance.containsDeliveredEnvelope(
+        'envelope-9999',
+      ),
+      isTrue,
+    );
+    expect(
+      storage.getSettings().get('reliable.delivered_envelopes.v1'),
+      isNull,
+    );
   });
 }

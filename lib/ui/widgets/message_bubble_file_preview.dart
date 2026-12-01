@@ -13,22 +13,47 @@ import '../../core/runtime/diagnostic_log.dart' as diag;
 import '../localization/app_strings.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import '../theme/app_theme.dart';
-import 'package:peerlink/features/chat/application/chat_media_thumbnail_service.dart';
 import 'message_bubble_audio_preview.dart';
+import 'local_media_scope.dart';
 import 'message_file_availability_cache.dart';
 import 'message_bubble_video_preview.dart';
 
-class MessageFilePreview extends StatefulWidget {
-  final Message message;
-
+class MessageFilePreview extends StatelessWidget {
   const MessageFilePreview({super.key, required this.message});
-
+  final Message message;
   @override
-  State<MessageFilePreview> createState() => _MessageFilePreviewState();
+  Widget build(BuildContext context) {
+    if (!message.isImage && !message.isVideo) {
+      return _PlainMessageFilePreview(message: message);
+    }
+    final hasThumbnail = message.thumbnailPath?.isNotEmpty == true;
+    return ReadyLocalMedia(
+      paths: [hasThumbnail ? message.thumbnailPath : message.localFilePath],
+      builder: (paths) => _PlainMessageFilePreview(
+        message: Message.fromJson({
+          ...message.toJson(),
+          'localFilePath': hasThumbnail ? null : paths[0],
+          'thumbnailPath': hasThumbnail ? paths[0] : null,
+        }),
+      ),
+    );
+  }
 }
 
-class _MessageFilePreviewState extends State<MessageFilePreview> {
+class _PlainMessageFilePreview extends StatefulWidget {
+  final Message message;
+
+  const _PlainMessageFilePreview({required this.message});
+
+  @override
+  State<_PlainMessageFilePreview> createState() =>
+      __PlainMessageFilePreviewState();
+}
+
+class __PlainMessageFilePreviewState extends State<_PlainMessageFilePreview> {
   static final Set<String> _loggedMediaMessages = <String>{};
+  static const double _imagePreviewLogicalWidth = 292;
+  static const double _imagePreviewLogicalHeight = 220;
   bool? _hasLocalFile;
   int _generation = 0;
 
@@ -43,7 +68,7 @@ class _MessageFilePreviewState extends State<MessageFilePreview> {
   }
 
   @override
-  void didUpdateWidget(covariant MessageFilePreview oldWidget) {
+  void didUpdateWidget(covariant _PlainMessageFilePreview oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.message.localFilePath == widget.message.localFilePath &&
         oldWidget.message.thumbnailPath == widget.message.thumbnailPath &&
@@ -92,7 +117,7 @@ class _MessageFilePreviewState extends State<MessageFilePreview> {
       'cachedLocal=$_hasLocalFile local=${message.localFilePath ?? ""} '
       'thumb=${message.thumbnailPath ?? ""} '
       'embeddedBytes=${message.fileDataBase64?.length ?? 0} '
-      'mime=${message.mimeType ?? ""} file=${message.fileName ?? ""}',
+      'metadata=redacted',
       name: 'chat',
       level: 900,
     );
@@ -118,8 +143,9 @@ class _MessageFilePreviewState extends State<MessageFilePreview> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final sizeBytes = message.fileSizeBytes ?? 0;
-    final imageCacheWidth = (360 * MediaQuery.devicePixelRatioOf(context))
-        .round();
+    final pixelRatio = MediaQuery.devicePixelRatioOf(context);
+    final imageCacheWidth = (_imagePreviewLogicalWidth * pixelRatio).round();
+    final imageCacheHeight = (_imagePreviewLogicalHeight * pixelRatio).round();
     final sizeLabel = sizeBytes < 1024
         ? '$sizeBytes B'
         : sizeBytes < 1024 * 1024
@@ -137,6 +163,7 @@ class _MessageFilePreviewState extends State<MessageFilePreview> {
                 width: double.infinity,
                 height: 220,
                 cacheWidth: imageCacheWidth,
+                cacheHeight: imageCacheHeight,
                 fit: BoxFit.cover,
                 filterQuality: FilterQuality.low,
                 gaplessPlayback: true,
@@ -149,6 +176,7 @@ class _MessageFilePreviewState extends State<MessageFilePreview> {
                 width: double.infinity,
                 height: 220,
                 cacheWidth: imageCacheWidth,
+                cacheHeight: imageCacheHeight,
                 fit: BoxFit.cover,
                 filterQuality: FilterQuality.low,
                 gaplessPlayback: true,
@@ -218,21 +246,13 @@ class _MessageFilePreviewState extends State<MessageFilePreview> {
 
   File? _currentThumbnailFile(Message message) {
     final path = _thumbnailPath(message);
-    if (path == null ||
-        path.isEmpty ||
-        !path.endsWith(ChatMediaThumbnailService.thumbnailSuffix)) {
-      return null;
-    }
+    if (path == null || path.isEmpty) return null;
     return File(path);
   }
 
   String? _thumbnailPath(Message message) {
     final path = message.thumbnailPath?.trim();
-    if (path == null ||
-        path.isEmpty ||
-        !path.endsWith(ChatMediaThumbnailService.thumbnailSuffix)) {
-      return null;
-    }
+    if (path == null || path.isEmpty) return null;
     return path;
   }
 

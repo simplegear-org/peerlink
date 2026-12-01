@@ -3,6 +3,34 @@ import 'package:peerlink/core/calls/call_models.dart';
 import 'package:peerlink/core/firebase/firebase_push_payload.dart';
 
 void main() {
+  test('group key hints accept APNs integers and FCM decimal strings', () {
+    for (final value in <Object>[12, '12']) {
+      final payload = FirebasePushPayload.fromMap({
+        'type': 'direct_update',
+        'groupId': 'group:1',
+        'wakeUpOnly': 'true',
+        'keyVersion': value,
+      });
+      expect(payload.groupKeyVersionHint, 12);
+      expect(payload.isInternalControl, isTrue);
+    }
+    for (final value in <Object?>[
+      null, 0, -1, 1.5, true, '01', '1e2', '9007199254740992',
+    ]) {
+      final payload = FirebasePushPayload.fromMap({
+        'type': 'group_update',
+        'groupId': 'group:1',
+        'keyVersion': value,
+      });
+      expect(payload.groupKeyVersionHint, isNull);
+      expect(payload.isMessageLike, isTrue);
+    }
+    expect(FirebasePushPayload.fromMap({
+      'type': 'direct_update',
+      'keyVersion': 12,
+    }).groupKeyVersionHint, isNull);
+  });
+
   test('FirebasePushPayload unifies call fields from nested data payload', () {
     final payload = FirebasePushPayload.fromMap(<String, dynamic>{
       'data': <String, dynamic>{
@@ -39,6 +67,22 @@ void main() {
     expect(payload.hasPeerAndCallId, isTrue);
     expect(payload.callPeerId, 'peer-b');
     expect(payload.callMediaType, CallMediaType.audio);
+  });
+
+  test('FirebasePushPayload recognizes explicit call_end type', () {
+    final payload = FirebasePushPayload.fromMap(<String, dynamic>{
+      'type': 'call_end',
+      'callerUserId': 'peer-b',
+      'callId': 'call-3',
+      'callAction': 'end',
+      'mediaType': 'end',
+    });
+
+    expect(payload.type, 'call_end');
+    expect(payload.isCallEnd, isTrue);
+    expect(payload.isCallInvite, isFalse);
+    expect(payload.isCallPayload, isTrue);
+    expect(payload.hasPeerAndCallId, isTrue);
   });
 
   test('FirebasePushPayload parses stringified nested data from iOS bridge', () {
@@ -108,5 +152,24 @@ void main() {
     expect(payload.isModerationBan, isTrue);
     expect(payload.isModerationWarning, isFalse);
     expect(payload.rawSignedModerationStatus, isA<String>());
+  });
+
+  test('FirebasePushPayload classifies explicit group control as internal', () {
+    final payload = FirebasePushPayload.fromMap(<String, dynamic>{
+      'type': 'group_members_update',
+      'wakeUpOnly': true,
+      'groupId': 'group:1',
+    });
+
+    expect(payload.isInternalControl, isTrue);
+  });
+
+  test('FirebasePushPayload keeps a normal message displayable', () {
+    final payload = FirebasePushPayload.fromMap(<String, dynamic>{
+      'type': 'message',
+      'message': 'hello',
+    });
+
+    expect(payload.isInternalControl, isFalse);
   });
 }

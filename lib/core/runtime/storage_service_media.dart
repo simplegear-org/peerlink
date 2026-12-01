@@ -6,6 +6,7 @@
 
 import 'dart:io';
 import 'dart:isolate';
+import '../../features/media/infrastructure/canonical_media_store.dart';
 
 import 'app_file_logger.dart';
 import 'storage_service_paths.dart';
@@ -13,6 +14,7 @@ import 'storage_service_paths.dart';
 class StorageServiceMedia {
   const StorageServiceMedia({
     required this.mediaDirectory,
+    this.canonical,
     required this.loadAllChatSummaries,
     required this.readChatMessages,
     required this.writeChatMessages,
@@ -20,6 +22,7 @@ class StorageServiceMedia {
   });
 
   final Directory? mediaDirectory;
+  final CanonicalMediaStore? canonical;
   final Future<List<Map<String, dynamic>>> Function() loadAllChatSummaries;
   final Future<List<Map<String, dynamic>>> Function(String peerId)
   readChatMessages;
@@ -37,6 +40,15 @@ class StorageServiceMedia {
     required String fileName,
     required List<int> bytes,
   }) async {
+    if (canonical != null) {
+      return canonical!.saveBytes(
+        peerId: peerId,
+        messageId: messageId,
+        fileName: fileName,
+        bytes: bytes,
+      );
+    }
+    File? temporary;
     try {
       final peerDir = await _ensurePeerDirectory(peerId);
       if (peerDir == null) {
@@ -50,9 +62,21 @@ class StorageServiceMedia {
 
       final safeName = StorageServicePaths.safeMediaFileName(fileName);
       final file = File('${peerDir.path}/$messageId-$safeName');
-      await file.writeAsBytes(bytes, flush: true);
+      temporary = File('${file.path}.part');
+      await temporary.writeAsBytes(bytes, flush: true);
+      await temporary.rename(file.path);
       return file.path;
     } catch (error, stackTrace) {
+      try {
+        if (temporary != null && await temporary.exists()) {
+          await temporary.delete();
+        }
+      } catch (cleanupError) {
+        AppFileLogger.log(
+          '[storage_media] temporary cleanup failed '
+          'peerId=$peerId messageId=$messageId error=$cleanupError',
+        );
+      }
       AppFileLogger.log(
         '[storage_media] saveBytes failed peerId=$peerId '
         'messageId=$messageId fileName=$fileName '
@@ -69,6 +93,14 @@ class StorageServiceMedia {
     required String fileName,
     required String sourcePath,
   }) async {
+    if (canonical != null) {
+      return canonical!.saveFile(
+        peerId: peerId,
+        messageId: messageId,
+        fileName: fileName,
+        sourcePath: sourcePath,
+      );
+    }
     try {
       final sourceFile = File(sourcePath);
       if (!await sourceFile.exists()) {
@@ -110,7 +142,14 @@ class StorageServiceMedia {
     }
   }
 
-  Future<void> deleteFile(String? path) async {
+  Future<void> deleteFile(
+    String? path, {
+    String? peerId,
+    String? messageId,
+  }) async {
+    if (canonical != null) {
+      return canonical!.deleteFile(path, peerId: peerId, messageId: messageId);
+    }
     if (path == null || path.isEmpty) {
       return;
     }
@@ -126,6 +165,7 @@ class StorageServiceMedia {
   }
 
   Future<void> deletePeerDirectory(String peerId) async {
+    if (canonical != null) return canonical!.deletePeer(peerId);
     try {
       final currentMediaDirectory = mediaDirectory;
       if (currentMediaDirectory == null) {
@@ -162,6 +202,10 @@ class StorageServiceMedia {
       final messages = await readChatMessages(peerId);
       var changedMessages = false;
       for (final message in messages) {
+        if ((message['thumbnailPath'] as String?)?.isNotEmpty == true) {
+          message['thumbnailPath'] = null;
+          changedMessages = true;
+        }
         if ((message['localFilePath'] as String?)?.isNotEmpty == true) {
           message['localFilePath'] = null;
           changedMessages = true;
@@ -178,6 +222,10 @@ class StorageServiceMedia {
       }
     }
 
+    if (canonical != null) {
+      await canonical!.clear();
+      return;
+    }
     final currentMediaDirectory = mediaDirectory;
     if (currentMediaDirectory != null && await currentMediaDirectory.exists()) {
       await currentMediaDirectory.delete(recursive: true);
@@ -197,13 +245,33 @@ class StorageServiceMedia {
     required String messageId,
     required String fileName,
     String? previousPath,
+    bool allowPickedImageRecovery = false,
+    int? expectedSizeBytes,
   }) async {
     if (mediaDirectory == null) {
-      return null;
+      throw StateError('Media storage is not initialized');
     }
 
-    final prev = previousPath?.trim();
     final safeName = StorageServicePaths.safeMediaFileName(fileName);
+    if (canonical case final owner?) {
+      // A completed canonical owner may resolve historical locators through its
+      // encrypted index, but must never restart legacy filesystem discovery.
+      final candidates = [
+        if (previousPath?.isNotEmpty == true) owner.paths.resolve(previousPath),
+        owner.resolveLegacyPath(
+          '${mediaDirectory!.path}/$peerId/$messageId-$safeName',
+        ),
+      ];
+      for (final resolved in candidates) {
+        if (resolved != null &&
+            resolved.startsWith('${mediaDirectory!.path}/objects/') &&
+            await File(resolved).exists()) {
+          return resolved;
+        }
+      }
+      return null;
+    }
+    final prev = previousPath?.trim();
     final exactCandidates = <String>{
       '$messageId-$safeName',
       if (prev != null && prev.isNotEmpty) File(prev).uri.pathSegments.last,
@@ -211,10 +279,14 @@ class StorageServiceMedia {
     final prefix = '$messageId-';
 
     File? source;
-    for (final path in StorageServicePaths.legacyMediaCandidateDirectories(
-      peerId: peerId,
-      previousPath: previousPath,
-    )) {
+    for (final path in <String>{
+      '${mediaDirectory!.path}/$peerId',
+      ...StorageServicePaths.legacyMediaCandidateDirectories(
+        peerId: peerId,
+        previousPath: previousPath,
+        currentMediaRoot: mediaDirectory!.path,
+      ),
+    }) {
       source = await _findLegacySourceFile(
         directoryPath: path,
         exactCandidates: exactCandidates,
@@ -225,9 +297,29 @@ class StorageServiceMedia {
       }
     }
 
-    if (source == null) {
-      return null;
+    if (source == null &&
+        allowPickedImageRecovery &&
+        expectedSizeBytes != null &&
+        expectedSizeBytes > 0) {
+      final container = StorageServicePaths.iosContainerForMediaRoot(
+        mediaDirectory!.path,
+      );
+      // Native picker-generated UUID + timestamp names identify an immutable
+      // local picked original. Never use generic user filenames or incoming media.
+      final pickedName = RegExp(
+        r'^image_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_[0-9]+\.(?:jpeg|jpg|png|heic|mp4|mov)$',
+      );
+      if (container != null && pickedName.hasMatch(fileName)) {
+        final picked = File('$container/Documents/picked_images/$fileName');
+        if (await picked.exists() &&
+            await picked.length() == expectedSizeBytes) {
+          source = picked;
+        }
+      }
     }
+    if (source == null) return null;
+
+    if (canonical == null && isManagedPath(source.path)) return source.path;
 
     final copiedPath = await saveFile(
       peerId: peerId,
@@ -235,7 +327,10 @@ class StorageServiceMedia {
       fileName: fileName,
       sourcePath: source.path,
     );
-    return copiedPath.isEmpty ? null : copiedPath;
+    if (copiedPath.isEmpty) {
+      throw FileSystemException('Local media migration failed');
+    }
+    return copiedPath;
   }
 
   Future<Directory?> _ensurePeerDirectory(String peerId) async {
@@ -285,13 +380,18 @@ class StorageServiceMedia {
         }
         final segments = entity.uri.pathSegments;
         final name = segments.isEmpty ? '' : segments.last;
-        return name.startsWith(prefix);
+        return name.startsWith(prefix) &&
+            !name.endsWith('.part') &&
+            !RegExp(r'-thumb(?:-first-visible-v\d+)?\.jpg$').hasMatch(name);
       }).toList();
       if (entries.isNotEmpty) {
         return entries.first as File;
       }
-    } catch (_) {
-      // Best effort legacy restore.
+    } catch (error) {
+      AppFileLogger.log(
+        '[storage_media] local scan failed type=${error.runtimeType}',
+      );
+      rethrow;
     }
 
     return null;

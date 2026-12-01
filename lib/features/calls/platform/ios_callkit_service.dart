@@ -13,9 +13,12 @@ import 'package:flutter/services.dart';
 import 'package:peerlink/core/calls/call_models.dart';
 import 'package:peerlink/core/firebase/firebase_push_payload.dart';
 import 'package:peerlink/core/node/node_facade.dart';
+import 'package:peerlink/core/platform/native_diagnostic_handoff.dart';
 import 'package:peerlink/core/runtime/app_file_logger.dart';
 import 'package:peerlink/core/runtime/push_token_service.dart';
 import 'package:peerlink/core/runtime/storage_service.dart';
+import 'package:peerlink/core/runtime/structured_diagnostic.dart';
+import 'package:peerlink/features/profile/application/peer_display_name_api.dart';
 import 'package:peerlink/features/contacts/infrastructure/contact_name_resolver.dart';
 
 typedef IosCallkitPushPayloadHandler =
@@ -102,20 +105,62 @@ class IosCallkitService {
 
   StreamSubscription<dynamic>? _eventSubscription;
   StreamSubscription<CallState>? _callStateSubscription;
+  StreamSubscription<String>? _nameSubscription;
   final StreamController<void> _openCallScreenController =
+      StreamController<void>.broadcast();
+  final StreamController<void> _incomingPresentationChanges =
       StreamController<void>.broadcast();
   IosCallkitFacadeAdapter? _facade;
   IosCallkitPushPayloadHandler? _onPushPayload;
   StorageService? _storage;
+  PeerDisplayNameApi? _displayNames;
   PushTokenService? _pushTokens;
   String? _lastVoipToken;
   String? _lastPresentedCallId;
   String? _lastOutgoingReportedCallId;
   bool _lastOutgoingReportedConnected = false;
   bool _hadBusyCallState = false;
+  String? _lastBusyCallId;
   bool _refreshInFlight = false;
 
   Stream<void> get onOpenCallScreen => _openCallScreenController.stream;
+  Stream<void> get onIncomingPresentationChanged =>
+      _incomingPresentationChanges.stream;
+
+  /// The native bridge owns system presentation, not the domain call state.
+  Future<bool> usesSystemIncomingPresentation(CallState state) async {
+    if (!_isSupportedPlatform() ||
+        !state.isIncoming ||
+        state.callId == null ||
+        state.peerId == null) {
+      return false;
+    }
+    try {
+      return await AppFileLogger.newContext.trace(
+        DiagnosticEventCode.callNotificationPresentation,
+        DiagnosticComponent.calls,
+        DiagnosticStage.notification,
+        () async =>
+            await _methodChannel.invokeMethod<bool>('ownsIncomingPresentation', {
+              'callId': state.callId,
+              'peerId': state.peerId,
+            }) ??
+            false,
+        reason: (system) => system
+            ? DiagnosticReason.callPresentationSystem
+            : DiagnosticReason.callPresentationInApp,
+      );
+    } catch (_) {
+      // A bridge failure must not make the call unanswerable.
+      return false;
+    }
+  }
+
+  Future<void> syncIncomingPresentationForBackground() async {
+    if (!_isSupportedPlatform()) return;
+    final state = _facade?.getCallState();
+    if (state != null && state.isIncoming) await _syncCallState(state);
+  }
 
   @visibleForTesting
   factory IosCallkitService.test({
@@ -123,18 +168,23 @@ class IosCallkitService {
     EventChannel? eventChannel,
     bool Function()? isIosOverride,
     required StorageService storage,
+    PeerDisplayNameApi? displayNames,
   }) {
     final service = IosCallkitService._(
       methodChannel: methodChannel,
       eventChannel: eventChannel,
       isIosOverride: isIosOverride,
     );
-    service.configureStorage(storage);
+    service.configureStorage(storage, displayNames: displayNames);
     return service;
   }
 
-  void configureStorage(StorageService storage) {
+  void configureStorage(
+    StorageService storage, {
+    PeerDisplayNameApi? displayNames,
+  }) {
     _storage = storage;
+    _displayNames = displayNames;
     _pushTokens = PushTokenService(storage: storage);
   }
 
@@ -142,8 +192,9 @@ class IosCallkitService {
     NodeFacade facade, {
     required StorageService storage,
     IosCallkitPushPayloadHandler? onPushPayload,
+    PeerDisplayNameApi? displayNames,
   }) async {
-    configureStorage(storage);
+    configureStorage(storage, displayNames: displayNames);
     return initializeWithAdapter(
       IosCallkitFacadeAdapter.fromNodeFacade(facade),
       onPushPayload: onPushPayload,
@@ -159,6 +210,22 @@ class IosCallkitService {
       return;
     }
     _facade = facade;
+    _nameSubscription ??= _displayNames?.updatesStream.listen((peerId) {
+      final state = _facade?.getCallState();
+      if (state == null || !state.isBusy || state.peerId != peerId) return;
+      unawaited(
+        _syncDisplayedCallerName(state).catchError((
+          Object error,
+          StackTrace stack,
+        ) {
+          AppFileLogger.log(
+            '[callkit] caller name update failed',
+            error: error,
+            stackTrace: stack,
+          );
+        }),
+      );
+    });
     _onPushPayload = onPushPayload;
     _eventSubscription ??= _eventChannel.receiveBroadcastStream().listen(
       _handleNativeEvent,
@@ -174,10 +241,13 @@ class IosCallkitService {
     _callStateSubscription ??= facade.getCallStateStream().listen(
       _syncCallState,
     );
+    await _syncCallState(facade.getCallState());
     await refreshVoipRegistration(reason: 'initialize');
   }
 
   Future<void> dispose() async {
+    await _nameSubscription?.cancel();
+    _nameSubscription = null;
     await _eventSubscription?.cancel();
     await _callStateSubscription?.cancel();
     _eventSubscription = null;
@@ -185,6 +255,7 @@ class IosCallkitService {
     _facade = null;
     _onPushPayload = null;
     _hadBusyCallState = false;
+    _lastBusyCallId = null;
     _refreshInFlight = false;
   }
 
@@ -229,6 +300,10 @@ class IosCallkitService {
     }
     final map = Map<String, dynamic>.from(event.cast<dynamic, dynamic>());
     final type = (map['type'] ?? '').toString().trim().toLowerCase();
+    if (type == 'callkit_diagnostic') {
+      importNativeDiagnostics(AppFileLogger.instance.diagnostics, map['batch']);
+      return;
+    }
     AppFileLogger.log(
       '[callkit] native event type=$type '
       'keys=${map.keys.join(",")} '
@@ -238,6 +313,10 @@ class IosCallkitService {
     );
     if (type == 'voip_token') {
       await _registerVoipTokenIfNeeded(map['token']?.toString());
+      return;
+    }
+    if (type == 'incoming_presentation_changed') {
+      _incomingPresentationChanges.add(null);
       return;
     }
     if (type == 'call_incoming') {
@@ -251,6 +330,19 @@ class IosCallkitService {
         callId: payload.callId,
         mediaType: payload.callMediaType,
       );
+      // A late required report may race with a domain answer or end.
+      final current = facade.getCallState();
+      if (current.callId == payload.callId &&
+          current.peerId == payload.callPeerId &&
+          current.isBusy) {
+        if (!current.isIncoming) await _syncCallState(current);
+      } else {
+        try {
+          await _methodChannel.invokeMethod<void>('endSystemCall', {
+            'callId': payload.callId,
+          });
+        } catch (_) {}
+      }
       final localName = await _resolveLocalContactName(payload.callPeerId);
       if (localName != null) {
         try {
@@ -384,9 +476,48 @@ class IosCallkitService {
     if (!_isSupportedPlatform()) {
       return;
     }
-    await _syncOutgoingCallState(state);
     if (state.isBusy) {
       _hadBusyCallState = true;
+      _lastBusyCallId = state.callId;
+    }
+    await _syncOutgoingCallState(state);
+    final current = _facade?.getCallState();
+    if (current?.callId != state.callId || current?.phase != state.phase) {
+      return;
+    }
+    if (state.isIncoming && state.callId != null && state.peerId != null) {
+      try {
+        await _methodChannel.invokeMethod<void>('showIncomingCall', {
+          'callId': state.callId,
+          'callerUserId': state.peerId,
+          'mediaType': state.mediaType.name,
+        });
+      } catch (error) {
+        AppFileLogger.log(
+          '[callkit] incoming presentation failed (${error.runtimeType})',
+        );
+      }
+    }
+    if (state.isBusy) {
+      if (state.direction == CallDirection.incoming &&
+          !state.isIncoming &&
+          state.callId != null &&
+          state.peerId != null) {
+        try {
+          await _methodChannel.invokeMethod<void>('syncAcceptedIncomingCall', {
+            'callId': state.callId,
+            'peerId': state.peerId,
+          });
+        } catch (error) {
+          AppFileLogger.newContext.event(
+            DiagnosticEventCode.callkitReport,
+            DiagnosticComponent.calls,
+            DiagnosticStage.operation,
+            DiagnosticResult.failed,
+            reason: classifyDiagnosticError(error),
+          );
+        }
+      }
       return;
     }
     final shouldDismissSystemCallUi =
@@ -396,11 +527,17 @@ class IosCallkitService {
             state.phase == CallPhase.failed);
     if (shouldDismissSystemCallUi) {
       _hadBusyCallState = false;
+      final endedCallId = state.callId ?? _lastBusyCallId;
+      _lastBusyCallId = null;
       _lastOutgoingReportedCallId = null;
       _lastOutgoingReportedConnected = false;
-      try {
-        await _methodChannel.invokeMethod<void>('endSystemCall');
-      } catch (_) {}
+      if (endedCallId != null) {
+        try {
+          await _methodChannel.invokeMethod<void>('endSystemCall', {
+            'callId': endedCallId,
+          });
+        } catch (_) {}
+      }
     }
   }
 
@@ -512,27 +649,20 @@ class IosCallkitService {
       return null;
     }
     try {
+      final names = _displayNames;
+      if (names != null) {
+        final resolved = names.displayNameFor(normalizedPeerId, compact: false);
+        return resolved == normalizedPeerId ? null : resolved;
+      }
       final storage = _storage;
       if (storage == null) {
         return null;
       }
       await storage.init();
-      final contacts = storage.getContacts();
-      Object? raw = contacts.get(normalizedPeerId);
-      raw ??= contacts.get(normalizedPeerId.toLowerCase());
-      raw ??= contacts.get(normalizedPeerId.toUpperCase());
-      if (raw == null) {
-        for (final key in contacts.keys) {
-          if (key.trim().toLowerCase() == normalizedPeerId.toLowerCase()) {
-            raw = contacts.get(key);
-            break;
-          }
-        }
-      }
       final resolved = ContactNameResolver.resolveFromEntry(
-        raw,
+        storage.getContacts().get(normalizedPeerId),
         peerId: normalizedPeerId,
-      ).trim();
+      );
       if (resolved.isEmpty || resolved == normalizedPeerId) {
         return null;
       }
@@ -545,6 +675,26 @@ class IosCallkitService {
         stackTrace: stackTrace,
       );
       return null;
+    }
+  }
+
+  Future<void> _syncDisplayedCallerName(CallState state) async {
+    final peerId = state.peerId;
+    final callId = state.callId;
+    final names = _displayNames;
+    if (peerId == null || callId == null || names == null) return;
+    final name = names.displayNameFor(peerId, compact: false);
+    if (state.direction == CallDirection.incoming) {
+      await _methodChannel.invokeMethod<void>('updateIncomingCallerName', {
+        'callId': callId,
+        'displayName': name,
+      });
+    } else if (state.direction == CallDirection.outgoing) {
+      await _methodChannel.invokeMethod<void>('updateOutgoingCall', {
+        'callId': callId,
+        'displayName': name,
+        'connected': state.phase == CallPhase.active,
+      });
     }
   }
 }

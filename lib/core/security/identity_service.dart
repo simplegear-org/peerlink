@@ -25,6 +25,20 @@ class _IdentityState {
   const _IdentityState({required this.home, required this.active});
 }
 
+enum IdentityInitializationStage {
+  signingKey,
+  signingPublicKey,
+  agreementKey,
+  agreementPublicKey,
+  installationId,
+  peerId,
+  identityBundle,
+  messagingEndpoint,
+  accountLoadStart,
+  accountIdentity,
+  accountLoadDone,
+}
+
 class IdentityService {
   static const signingKeyStorageKey = "peerlink.identity.signing.ed25519";
   static const agreementKeyStorageKey = "peerlink.identity.agreement.x25519";
@@ -68,7 +82,10 @@ class IdentityService {
   }
 
   /// Инициализирует identity и загружает/генерирует ключевые пары.
-  Future<void> initialize({String? fcmToken}) async {
+  Future<void> initialize({
+    String? fcmToken,
+    void Function(IdentityInitializationStage)? onInitializationStage,
+  }) async {
     if (_initialized) {
       if (fcmToken != null) {
         await updateMessagingEndpoint(fcmToken);
@@ -76,19 +93,32 @@ class IdentityService {
       return;
     }
 
+    onInitializationStage?.call(IdentityInitializationStage.signingKey);
     _signingKeyPair = await _storageSupport.loadOrCreateSigningKeyPair();
+    onInitializationStage?.call(IdentityInitializationStage.signingPublicKey);
     _signingPublicKey = await _signingKeyPair.extractPublicKey();
+    onInitializationStage?.call(IdentityInitializationStage.agreementKey);
     _agreementKeyPair = await _storageSupport.loadOrCreateAgreementKeyPair();
+    onInitializationStage?.call(IdentityInitializationStage.agreementPublicKey);
     _agreementPublicKey = await _agreementKeyPair.extractPublicKey();
+    onInitializationStage?.call(IdentityInitializationStage.installationId);
     installationId = await _storageSupport.loadOrCreateInstallationId();
+    onInitializationStage?.call(IdentityInitializationStage.peerId);
     nodeId = await _deriveStablePeerId(_signingPublicKey, installationId);
+    onInitializationStage?.call(IdentityInitializationStage.identityBundle);
     _identityBundleV3 = await _buildIdentityBundleV3();
     if (fcmToken != null) {
+      onInitializationStage?.call(
+        IdentityInitializationStage.messagingEndpoint,
+      );
       await updateMessagingEndpoint(fcmToken);
     }
+    onInitializationStage?.call(IdentityInitializationStage.accountLoadStart);
     final state = await _loadOrCreateIdentityState();
     _homeAccountIdentity = state.home;
     accountIdentity = state.active;
+    onInitializationStage?.call(IdentityInitializationStage.accountIdentity);
+    onInitializationStage?.call(IdentityInitializationStage.accountLoadDone);
     _initialized = true;
   }
 

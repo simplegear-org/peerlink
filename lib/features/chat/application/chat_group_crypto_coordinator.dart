@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:typed_data';
+import 'package:peerlink/core/security/group_key_delivery.dart';
 
 import 'package:peerlink/core/security/group_message_crypto_service.dart';
 import 'package:peerlink/features/chat/domain/chat.dart';
@@ -19,6 +20,8 @@ class ChatGroupCryptoCoordinator {
 
   final ChatGroupFlowService _groupFlowService;
   final GroupMessageCryptoService _groupMessageCryptoService;
+  Future<KeyDeliveryProgress> deliveryProgress(Chat chat) =>
+      _groupFlowService.deliveryProgress(chat);
 
   Future<void> rotateGroupKey(
     Chat groupChat, {

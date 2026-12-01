@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import '../runtime/structured_diagnostic.dart';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
@@ -19,6 +20,7 @@ import 'call_sdp_utils.dart';
 import 'call_video_state.dart';
 
 class CallPeerSessionController {
+  final DiagnosticContext? diagnosticContext;
   final CallOfferProcessingGate _offerProcessingGate =
       CallOfferProcessingGate();
   Future<void> _signalHandlingQueue = Future<void>.value();
@@ -88,6 +90,7 @@ class CallPeerSessionController {
   final void Function() _bumpSessionEpoch;
 
   CallPeerSessionController({
+    this.diagnosticContext,
     required SignalingService signaling,
     required CallVideoState videoState,
     required void Function(String message) log,
@@ -493,7 +496,19 @@ class CallPeerSessionController {
     _setPeer(peer);
     _bindPeerEvents(peer);
     _log('preparePeerConnection:createInitialLocalStream begin');
-    await _mediaStreamController.createInitialLocalStream(muted: _getMuted());
+    final diagnostic = diagnosticContext;
+    if (diagnostic == null) {
+      await _mediaStreamController.createInitialLocalStream(muted: _getMuted());
+    } else {
+      await diagnostic.trace(
+        DiagnosticEventCode.callMediaInitialization,
+        DiagnosticComponent.calls,
+        DiagnosticStage.media,
+        () =>
+            _mediaStreamController.createInitialLocalStream(muted: _getMuted()),
+        classify: (_) => DiagnosticReason.mediaInitializationFailed,
+      );
+    }
     _log('preparePeerConnection:createInitialLocalStream done');
     await _applySpeakerOn(_getSpeakerOn());
     _log(

@@ -5,14 +5,20 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
-import 'dart:developer' as developer;
+import 'dart:io';
+import 'durable_badge_composition.dart';
+import '../../core/runtime/app_file_logger.dart';
+import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 
 import 'package:peerlink/app/badges/app_badge_coordinator.dart';
+import 'package:peerlink/features/profile/application/peer_display_name_service.dart';
+import 'package:peerlink/features/profile/infrastructure/stored_peer_display_names.dart';
 import 'package:peerlink/app/composition/chat_controller_composition.dart';
 import 'package:peerlink/app/composition/chat_runtime_node_adapter.dart';
 import 'package:peerlink/app/composition/profile_avatar_node_adapter.dart';
 import 'package:peerlink/app/composition/settings_controller_composition.dart';
-import 'package:peerlink/core/node/node_facade.dart';
+import 'package:peerlink/app/runtime/late_bound_node_ports.dart';
+import 'package:peerlink/core/node/node_capability_apis.dart';
 import 'package:peerlink/core/notification/app_badge_service.dart';
 import 'package:peerlink/features/calls/platform/android_call_notification_service.dart';
 import 'package:peerlink/features/invites/application/invite_api.dart';
@@ -20,6 +26,7 @@ import 'package:peerlink/features/invites/application/pending_invite_store.dart'
 import 'package:peerlink/features/invites/infrastructure/invite_manifest_client.dart';
 import 'package:peerlink/features/invites/infrastructure/storage_pending_invite_store.dart';
 import 'package:peerlink/features/profile/application/avatar_service.dart';
+import 'package:peerlink/features/profile/infrastructure/local_avatar_cache.dart';
 import 'package:peerlink/features/profile/application/profile_inbound_service.dart';
 import 'package:peerlink/features/profile/application/profile_metadata_service.dart';
 import 'package:peerlink/features/profile/application/peer_profile_read_model.dart';
@@ -44,6 +51,7 @@ import 'package:peerlink/ui/state/contacts_controller.dart';
 import 'package:peerlink/ui/state/presence_service.dart';
 import 'package:peerlink/ui/state/settings_controller.dart';
 import 'package:peerlink/ui/state/ui_app_controller.dart';
+import 'package:peerlink/ui/performance/ui_performance_telemetry.dart';
 
 class AppUiDependencies {
   AppUiDependencies._({
@@ -52,6 +60,7 @@ class AppUiDependencies {
     required this.androidCallNotifications,
     required this.avatarService,
     required this.profileMetadataService,
+    required this.peerDisplayNames,
     required this.peerProfileReadService,
     required this.inviteApi,
     required this.pendingInviteStore,
@@ -68,10 +77,16 @@ class AppUiDependencies {
     required this.selfHostedDeployService,
     required this.presenceService,
     required this.appController,
+    required this.performanceTelemetry,
   });
 
   factory AppUiDependencies.create({
-    required NodeFacade facade,
+    required LateBoundIdentityPort identity,
+    required LateBoundNetworkPort network,
+    required MessagingApi messaging,
+    required CallsApi calls,
+    required ModerationApi moderation,
+    required RuntimeEventsApi events,
     required StorageService storage,
   }) {
     const chatSummaryStore = ChatDatabaseSummaryStore();
@@ -79,7 +94,11 @@ class AppUiDependencies {
       storage: storage,
       loadUnreadMessagesCount: chatSummaryStore.unreadMessagesCount,
     );
-    final contactsRepository = ContactsRepository(storage: storage);
+    final peerDisplayNames = StoredPeerDisplayNames.create(storage);
+    final contactsRepository = ContactsRepository(
+      storage: storage,
+      displayNames: peerDisplayNames,
+    );
     final accessControl = PeerAccessControlService(
       settingsBox: storage.getSettings(),
       contactsRepository: contactsRepository,
@@ -87,16 +106,16 @@ class AppUiDependencies {
     final moderationReports = ModerationReportService(
       settingsBox: storage.getSettings(),
       outbox: StorageModerationReportOutbox(storage.getSettings()),
-      localPeerId: () => facade.peerId,
-      deliverReport: facade.submitModerationReport,
+      localPeerId: () => identity.peerId,
+      deliverReport: moderation.submitModerationReport,
     );
     final moderationLifecycleService = ModerationLifecycleService(
       reports: moderationReports,
       log: (message) => developer.log(message, name: 'moderation'),
-    )..start();
+    );
     final notificationMutePreferences = SettingsNotificationMutePreferences(
       settings: storage.getSettings(),
-      onChanged: () => facade.syncPushAccessPolicy(
+      onChanged: () => network.syncAccessPolicyIfBound(
         reason: 'notification_mute_changed',
         force: true,
       ),
@@ -106,67 +125,113 @@ class AppUiDependencies {
     final contactsController = ContactsController(
       repository: contactsRepository,
       accessControl: accessControl,
-      onAccessPolicyChanged: (reason) {
-        unawaited(
-          facade.syncPushDeviceState(reason: reason, forcePolicy: true),
-        );
-      },
-      onAccessPolicyChangedNow: (reason) {
-        return facade.syncPushDeviceState(reason: reason, forcePolicy: true);
-      },
+      onAccessPolicyChanged: (reason) =>
+          unawaited(network.syncDeviceStateIfBound(reason)),
+      onAccessPolicyChangedNow: network.syncDeviceStateIfBound,
     );
     contactsController.loadIntoMemory();
     final avatarService = AvatarService(
-      transport: ProfileAvatarNodeAdapter(facade),
+      bootstrapSync: false,
+      restoreCachedAvatar: LocalAvatarCache(
+        storage: storage,
+      ).restorePathForPeer,
+      transport: ProfileAvatarNodeAdapter.ports(
+        identity: identity,
+        messaging: messaging,
+      ),
       storage: storage,
       chatSummaryStore: chatSummaryStore,
       contacts: contactsController,
     );
     final profileMetadataService = ProfileMetadataService(
+      serializeIncoming: storage.getSettings().withMutationLock,
+      readIncomingState: SettingsPeerProfileStore(
+        storage: storage,
+      ).readIncomingState,
       store: SettingsProfileStore(storage: storage),
       peerMetadataStore: SettingsProfilePeerMetadataStore(storage: storage),
       peerProfiles: SettingsPeerProfileStore(storage: storage),
-      transport: ProfileAvatarNodeAdapter(facade),
+      transport: ProfileAvatarNodeAdapter.ports(
+        identity: identity,
+        messaging: messaging,
+      ),
       contacts: contactsController,
     );
+    peerDisplayNames.bindUpdates([
+      contactsController.nameUpdatesStream,
+      profileMetadataService.updatesStream,
+    ]);
     final peerProfileReadService = PeerProfileReadService(
+      displayNames: contactsRepository.displayNames,
       profiles: profileMetadataService,
+      updatesStream: contactsRepository.displayNames.updatesStream,
       contacts: contactsController,
       accessPolicy: accessControl,
       localProfile: profileMetadataService,
-      localPeerId: facade.peerId,
+      localPeerId: identity.peerId,
     );
     final inviteApi = InviteManifestClient();
     final pendingInviteStore = StoragePendingInviteStore(storage);
     final settingsController = SettingsController(
-      identity: facade,
-      network: facade,
-      messaging: facade,
+      identity: identity,
+      network: network,
+      messaging: messaging,
       storage: storage,
       profileMetadata: profileMetadataService,
+      displayNames: peerDisplayNames,
       dependenciesFactory: SettingsControllerComposition.create,
+      isNetworkReady: () => network.isBound,
     );
     final badgeCoordinator = AppBadgeCoordinator(
+      loadDurableSnapshot: Platform.isIOS
+          ? () => DurableBadgeComposition.read(
+              storage: storage,
+              diagnostic: AppFileLogger.context,
+              check: () {},
+            )
+          : null,
       appBadgeService: appBadgeService,
       callsController: callsController,
+      loadDurableUnreadMessagesCount: chatSummaryStore.unreadMessagesCount,
     );
     final chatController = ChatController(
-      ChatRuntimeNodeAdapter(facade),
+      ChatRuntimeNodeAdapter.ports(
+        identity: identity,
+        messaging: messaging,
+        network: network,
+        calls: calls,
+        moderation: moderation,
+        events: events,
+      ),
       storage: storage,
       avatarService: ProfileInboundService(
         avatar: avatarService,
         metadata: profileMetadataService,
       ),
       dependenciesFactory: ChatControllerComposition.create,
+      observeAppLifecycle: false,
+      isNetworkReady: () => network.isBound,
       onUnreadBadgeCountChanged: (unreadCount) {
-        badgeCoordinator.syncAppIconBadge(unreadMessagesOverride: unreadCount);
+        badgeCoordinator.syncAppIconBadge();
       },
     );
-    badgeCoordinator.unreadMessagesCount = chatController.unreadMessagesCount;
+    profileMetadataService.bindGroupPeers(
+      updates: chatController.messageUpdatesStream.where(
+        (peerId) =>
+            peerId.isEmpty || chatController.chats[peerId]?.isGroup == true,
+      ),
+      peerIds: () => chatController.chats.values
+          .where(
+            (chat) =>
+                chat.isGroup && chat.memberPeerIds.contains(identity.peerId),
+          )
+          .expand((chat) => chat.memberPeerIds),
+      networkReady: () => network.isBound,
+    );
     final restrictionController = AppRestrictionController(
-      identity: facade,
-      moderation: facade,
-      calls: facade,
+      identity: identity,
+      moderation: moderation,
+      calls: calls,
       settingsController: settingsController,
       storage: storage,
     );
@@ -181,6 +246,7 @@ class AppUiDependencies {
       androidCallNotifications: const AndroidCallNotificationService(),
       avatarService: avatarService,
       profileMetadataService: profileMetadataService,
+      peerDisplayNames: peerDisplayNames,
       peerProfileReadService: peerProfileReadService,
       inviteApi: inviteApi,
       pendingInviteStore: pendingInviteStore,
@@ -195,16 +261,20 @@ class AppUiDependencies {
       settingsController: settingsController,
       restrictionController: restrictionController,
       selfHostedDeployService: SelfHostedDeployService(),
-      presenceService: PresenceService(presence: facade),
+      presenceService: PresenceService(presence: network),
       appController: appController,
+      performanceTelemetry: UiPerformanceTelemetry(),
     );
   }
 
   final AppBadgeService appBadgeService;
   final AppBadgeCoordinator badgeCoordinator;
   final AndroidCallNotificationService androidCallNotifications;
+  Stream<(String, String)> get androidCallDeclines =>
+      androidCallNotifications.declines;
   final AvatarService avatarService;
   final ProfileMetadataService profileMetadataService;
+  final PeerDisplayNameService peerDisplayNames;
   final PeerProfileReadService peerProfileReadService;
   final InviteApi inviteApi;
   final PendingInviteStore pendingInviteStore;
@@ -221,10 +291,18 @@ class AppUiDependencies {
   final SelfHostedDeployService selfHostedDeployService;
   final PresenceService presenceService;
   final UiAppController appController;
+  final UiPerformanceTelemetry performanceTelemetry;
 
   Future<void> dispose() async {
+    await badgeCoordinator.dispose();
+    await peerDisplayNames.dispose();
+    contactsController.dispose();
+    settingsController.dispose();
+    await profileMetadataService.dispose();
+    await chatController.dispose();
     await moderationLifecycleService.dispose();
     await avatarService.dispose();
     await presenceService.dispose();
+    performanceTelemetry.dispose();
   }
 }

@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'package:peerlink/core/node/node_capability_apis.dart';
+import 'package:peerlink/features/notifications/infrastructure/settings_notification_preview_preferences.dart';
 import 'package:peerlink/core/runtime/app_data_cleaner_service.dart';
 import 'package:peerlink/core/runtime/app_file_logger.dart';
 import 'package:peerlink/core/runtime/peer_access_control_service.dart';
@@ -15,6 +16,7 @@ import 'package:peerlink/core/runtime/storage_service.dart';
 import 'package:peerlink/core/runtime/terms_acceptance_service.dart';
 import 'package:peerlink/core/security/account_identity.dart';
 import 'package:peerlink/features/contacts/infrastructure/contacts_repository.dart';
+import 'package:peerlink/features/profile/infrastructure/stored_peer_display_names.dart';
 import 'package:peerlink/features/settings/application/settings_account_membership_service.dart';
 import 'package:peerlink/features/settings/application/settings_controller_dependencies.dart';
 import 'package:peerlink/features/settings/application/settings_controller_models.dart';
@@ -93,7 +95,10 @@ class SettingsControllerComposition {
       identity: identity,
       storage: storage,
     );
-    final contactsRepository = ContactsRepository(storage: storage);
+    final contactsRepository = ContactsRepository(
+      storage: storage,
+      displayNames: StoredPeerDisplayNames.create(storage),
+    );
     final accessControl = PeerAccessControlService(
       settingsBox: storage.getSettings(),
       contactsRepository: contactsRepository,
@@ -178,6 +183,9 @@ class SettingsControllerComposition {
           pairingStateService.removeIncomingAccountMembershipUpdate,
     );
     return SettingsControllerDependencies(
+      notificationPreview: SettingsNotificationPreviewPreferences(
+        storage.getSettings(),
+      ),
       health: health,
       dataCleaner: dataCleaner,
       pushTokens: PushTokenService(storage: storage),
@@ -198,7 +206,9 @@ class SettingsControllerComposition {
       termsAcceptance: TermsAcceptanceService(
         settingsBox: storage.getSettings(),
       ),
-      contactDisplayName: contactsRepository.displayName,
+      contactDisplayName: (peerId, {fallback}) => contactsRepository
+          .displayNames
+          .displayNameFor(peerId, profileNameHint: fallback, compact: false),
     );
   }
 }

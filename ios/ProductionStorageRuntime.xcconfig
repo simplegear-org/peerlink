@@ -1,0 +1,6 @@
+// Shared runtime identity for device Release builds, independent of distribution.
+PEERLINK_SHARED_APP_GROUP[sdk=iphoneos*] = group.org.simplegear.peerlinkapp
+PEERLINK_SHARED_KEYCHAIN_GROUP[sdk=iphoneos*] = $(DEVELOPMENT_TEAM).org.simplegear.peerlinkapp
+PEERLINK_PRODUCTION_ENTITLEMENTS_Runner = Runner/ProductionSharedStorage.entitlements
+PEERLINK_PRODUCTION_ENTITLEMENTS_PeerLinkNotificationService = PeerLinkNotificationService/ProductionSharedStorage.entitlements
+CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*] = $(PEERLINK_PRODUCTION_ENTITLEMENTS_$(TARGET_NAME))

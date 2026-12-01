@@ -1,0 +1,3 @@
+// Same Release runtime as Archive, with local update-only Ad Hoc signing.
+#include "ProductionSharedStorage.xcconfig"
+#include "ProductionRuntime.xcconfig"

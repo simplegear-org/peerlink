@@ -13,9 +13,12 @@ import 'package:record/record.dart';
 import '../localization/app_strings.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import '../state/chat_controller.dart';
+import '../widgets/local_media_scope.dart';
+import '../../features/media/application/local_media_access.dart';
 
 class ChatScreenAudioActions {
   final AudioRecorder _audioRecorder;
+  LocalMediaLease? _recordingLease;
 
   Timer? _recordingTimer;
   bool isRecordingVoice = false;
@@ -65,8 +68,19 @@ class ChatScreenAudioActions {
         return;
       }
 
-      final path =
-          '${Directory.systemTemp.path}/voice_${DateTime.now().microsecondsSinceEpoch}.m4a';
+      if (!isMounted() || !context.mounted) return;
+      final localAccess = LocalMediaScope.maybeOf(context);
+      final ManagedMediaTemporaryAccess? access =
+          localAccess is ManagedMediaTemporaryAccess
+          ? localAccess as ManagedMediaTemporaryAccess
+          : null;
+      if (access == null) {
+        throw StateError('Managed media temporary storage unavailable');
+      }
+      await _recordingLease?.release();
+      final lease = await access.createWritableMedia(extension: '.m4a');
+      _recordingLease = lease;
+      final path = lease.path;
       await _audioRecorder.start(
         const RecordConfig(
           encoder: AudioEncoder.aacLc,
@@ -92,6 +106,10 @@ class ChatScreenAudioActions {
         refresh();
       }
     } catch (error) {
+      if (!isRecordingVoice) {
+        await _recordingLease?.release();
+        _recordingLease = null;
+      }
       if (!isMounted() || !context.mounted) {
         return;
       }
@@ -140,6 +158,8 @@ class ChatScreenAudioActions {
         // Ignore cleanup failure for empty recording.
       }
       stoppedRecordingPath = null;
+      await _recordingLease?.release();
+      _recordingLease = null;
       if (isMounted()) {
         refresh();
       }
@@ -147,6 +167,8 @@ class ChatScreenAudioActions {
       isRecordingVoice = false;
       recordingPath = null;
       stoppedRecordingPath = null;
+      await _recordingLease?.release();
+      _recordingLease = null;
       if (isMounted() && context.mounted) {
         refresh();
         ScaffoldMessenger.of(context).showSnackBar(
@@ -198,6 +220,8 @@ class ChatScreenAudioActions {
       );
 
       stoppedRecordingPath = null;
+      await _recordingLease?.release();
+      _recordingLease = null;
       if (isMounted()) {
         refresh();
       }
@@ -217,6 +241,13 @@ class ChatScreenAudioActions {
 
   Future<void> dispose() async {
     _recordingTimer?.cancel();
-    await _audioRecorder.dispose();
+    try {
+      await _audioRecorder.dispose();
+    } finally {
+      // Recorder/plugin teardown failure must not retain our plaintext source.
+      // A failed release keeps its lease so the owner may retry disposal.
+      await _recordingLease?.release();
+      _recordingLease = null;
+    }
   }
 }

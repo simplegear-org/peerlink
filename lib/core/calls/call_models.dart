@@ -32,6 +32,7 @@ class CallState {
   final CallMediaType mediaType;
   final bool isMuted;
   final bool speakerOn;
+  final bool proximityNear;
   final TransportMode? transportMode;
   final String? transportLabel;
   final String? debugStatus;
@@ -66,6 +67,7 @@ class CallState {
     this.mediaType = CallMediaType.audio,
     this.isMuted = false,
     this.speakerOn = false,
+    this.proximityNear = false,
     this.transportMode,
     this.transportLabel,
     this.debugStatus,
@@ -109,6 +111,7 @@ class CallState {
     CallMediaType? mediaType,
     bool? isMuted,
     bool? speakerOn,
+    bool? proximityNear,
     TransportMode? transportMode,
     String? transportLabel,
     String? debugStatus,
@@ -153,6 +156,7 @@ class CallState {
       mediaType: mediaType ?? this.mediaType,
       isMuted: isMuted ?? this.isMuted,
       speakerOn: speakerOn ?? this.speakerOn,
+      proximityNear: proximityNear ?? this.proximityNear,
       transportMode: clearTransportMode
           ? null
           : (transportMode ?? this.transportMode),

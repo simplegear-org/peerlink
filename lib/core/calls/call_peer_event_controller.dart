@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:async';
+import '../runtime/structured_diagnostic.dart';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
@@ -16,6 +17,7 @@ import 'call_media_stream_controller.dart';
 import 'call_sdp_utils.dart';
 
 class CallPeerEventController {
+  final DiagnosticContext? diagnosticContext;
   final SignalingService _signaling;
   final TurnAllocator? _turnAllocator;
   final CallMediaStreamController _mediaStreamController;
@@ -42,6 +44,7 @@ class CallPeerEventController {
   final void Function(String error) _armIceFailureState;
 
   const CallPeerEventController({
+    this.diagnosticContext,
     required SignalingService signaling,
     required TurnAllocator? turnAllocator,
     required CallMediaStreamController mediaStreamController,
@@ -149,6 +152,12 @@ class CallPeerEventController {
       _log('iceState=$state');
       if (state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
           state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+        diagnosticContext?.event(
+          DiagnosticEventCode.callIceConnected,
+          DiagnosticComponent.calls,
+          DiagnosticStage.ice,
+          DiagnosticResult.success,
+        );
         _setIceConnected(true);
         _armPostIceRecoveryFlowWatch();
         _notifyConnected();
@@ -158,9 +167,23 @@ class CallPeerEventController {
         }
       }
       if (state == RTCIceConnectionState.RTCIceConnectionStateChecking) {
+        diagnosticContext?.event(
+          DiagnosticEventCode.callIceChecking,
+          DiagnosticComponent.calls,
+          DiagnosticStage.ice,
+          DiagnosticResult.start,
+        );
         _setIceConnected(false);
       }
       if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
+        diagnosticContext?.event(
+          DiagnosticEventCode.callFailed,
+          DiagnosticComponent.calls,
+          DiagnosticStage.ice,
+          DiagnosticResult.failed,
+          reason: DiagnosticReason.iceConnectionFailed,
+          retryable: true,
+        );
         _setIceConnected(false);
         _beginIceRecoveryFlowWatch();
         _armIceFailureState('ICE connection failed');
@@ -172,6 +195,14 @@ class CallPeerEventController {
         );
       }
       if (state == RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+        diagnosticContext?.event(
+          DiagnosticEventCode.callRecovery,
+          DiagnosticComponent.calls,
+          DiagnosticStage.ice,
+          DiagnosticResult.deferred,
+          reason: DiagnosticReason.iceDisconnected,
+          retryable: true,
+        );
         _setIceConnected(false);
         _beginIceRecoveryFlowWatch();
         _armIceDisconnectedTimer();

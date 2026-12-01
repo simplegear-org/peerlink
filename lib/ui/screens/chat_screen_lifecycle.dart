@@ -101,41 +101,13 @@ class ChatScreenLifecycle {
         if (peerId != chat().peerId || !isMounted()) {
           return;
         }
-        if (!controller().chats.containsKey(chat().peerId)) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (isMounted()) {
-              Navigator.of(context()).maybePop();
-            }
-          });
-          return;
-        }
-
-        final wasNearBottom = scrollCoordinator.isNearBottom();
-        developer.log(
-          '[chat_ui] message-update peer=${chat().peerId} '
-          'messages=${chat().messages.length} wasNearBottom=$wasNearBottom '
-          'initialApplied=${scrollCoordinator.initialPositionApplied}',
-          name: 'chat',
-          level: 900,
-        );
-        refresh();
+        // Delivery/read/membership updates never issue route or scroll commands.
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          scrollCoordinator.syncScrollToBottomButton();
-        });
-
-        if (scrollCoordinator.initialPositionApplied) {
-          if (wasNearBottom) {
-            scrollCoordinator.scheduleFollowBottomAndRead();
-          } else {
-            developer.log(
-              '[chat_ui] message update no auto-read peer=${chat().peerId} '
-              'reason=not-at-bottom',
-              name: 'chat',
-            );
+          if (isMounted()) {
+            scrollCoordinator.syncScrollToBottomButton();
+            scrollCoordinator.scheduleVisibleReadCheck();
           }
-        } else {
-          scrollCoordinator.scheduleInitialViewport();
-        }
+        });
       } catch (e, stack) {
         developer.log(
           '[chat_ui] message listener failed: $e\n$stack',

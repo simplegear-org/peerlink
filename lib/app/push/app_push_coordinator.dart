@@ -7,7 +7,9 @@
 import 'dart:async';
 
 import 'package:peerlink/core/calls/call_models.dart';
+import 'package:peerlink/app/background/background_message_sync_coordinator.dart';
 import 'package:peerlink/core/firebase/firebase_messaging_service.dart';
+import 'package:peerlink/core/firebase/firebase_push_callback_registry.dart';
 import 'package:peerlink/core/firebase/firebase_push_payload.dart';
 import 'package:peerlink/core/node/node_capability_apis.dart';
 import 'package:peerlink/core/runtime/app_file_logger.dart';
@@ -26,43 +28,62 @@ typedef AppModerationPolicyPushHandler =
 typedef AppCallRouteSync = Future<void> Function(CallState state);
 typedef AppMissedCallsBadgeRefresh =
     Future<void> Function({required bool markSeen});
+typedef AppDurableBadgeRefresh = Future<void> Function();
+typedef AppOpenChatFromPush =
+    Future<void> Function(FirebasePushPayload payload);
 
 class AppPushCoordinator {
   AppPushCoordinator({
     required CallsApi calls,
-    required NetworkApi network,
+    required BackgroundMessageSyncCoordinator messageSync,
     required AppGroupMembersPushHandler onGroupMembersUpdate,
     required AppModerationPolicyPushHandler onModerationPolicy,
     required AppExternalInteractionGate shouldDropExternalInteraction,
     required AppOpenedPushDropper shouldDropOpenedPush,
     required AppMissedCallsBadgeRefresh refreshMissedCallsBadge,
+    required AppDurableBadgeRefresh refreshDurableBadge,
+    Future<void> Function(String groupId)? reconcileGroupMessages,
+    Future<void> Function(DateTime deadline)? drainGroupKeyAcknowledgements,
+    void Function(String groupId)? refreshGroupKeyProjection,
     required AppCallRouteSync syncCallRoute,
     required bool Function() canHandleExternalInteraction,
     required void Function() showCallsTab,
     required void Function() showChatsTab,
+    required AppOpenChatFromPush openChatFromPush,
   }) : _calls = calls,
-       _network = network,
+       _messageSync = messageSync,
        _onGroupMembersUpdate = onGroupMembersUpdate,
        _onModerationPolicy = onModerationPolicy,
        _shouldDropExternalInteraction = shouldDropExternalInteraction,
        _shouldDropOpenedPush = shouldDropOpenedPush,
        _refreshMissedCallsBadge = refreshMissedCallsBadge,
+       _refreshDurableBadge = refreshDurableBadge,
+       _reconcileGroupMessages = reconcileGroupMessages,
+       _drainGroupKeyAcknowledgements = drainGroupKeyAcknowledgements,
+       _refreshGroupKeyProjection = refreshGroupKeyProjection,
        _syncCallRoute = syncCallRoute,
        _canHandleExternalInteraction = canHandleExternalInteraction,
        _showCallsTab = showCallsTab,
-       _showChatsTab = showChatsTab;
+       _showChatsTab = showChatsTab,
+       _openChatFromPush = openChatFromPush;
 
   final CallsApi _calls;
-  final NetworkApi _network;
+  final BackgroundMessageSyncCoordinator _messageSync;
   final AppGroupMembersPushHandler _onGroupMembersUpdate;
   final AppModerationPolicyPushHandler _onModerationPolicy;
   final AppExternalInteractionGate _shouldDropExternalInteraction;
   final AppOpenedPushDropper _shouldDropOpenedPush;
   final AppMissedCallsBadgeRefresh _refreshMissedCallsBadge;
+  final AppDurableBadgeRefresh _refreshDurableBadge;
+  final Future<void> Function(String groupId)? _reconcileGroupMessages;
+  final Future<void> Function(DateTime deadline)?
+  _drainGroupKeyAcknowledgements;
+  final void Function(String groupId)? _refreshGroupKeyProjection;
   final AppCallRouteSync _syncCallRoute;
   final bool Function() _canHandleExternalInteraction;
   final void Function() _showCallsTab;
   final void Function() _showChatsTab;
+  final AppOpenChatFromPush _openChatFromPush;
   bool _registered = false;
 
   void register() {
@@ -73,6 +94,8 @@ class AppPushCoordinator {
     FirebaseMessagingService.onGroupMembersUpdateFromPush =
         _handleGroupMembersUpdate;
     FirebaseMessagingService.onPushOpened = _handlePushOpened;
+    FirebaseMessagingService.onBackgroundPush = _handleBackgroundPush;
+    unawaited(FirebaseMessagingService.consumePendingBackgroundPushIfAny());
     FirebaseMessagingService.onModerationPolicyFromPush =
         _handleModerationPolicy;
   }
@@ -84,6 +107,7 @@ class AppPushCoordinator {
     FirebaseMessagingService.onGroupMembersUpdateFromPush = null;
     FirebaseMessagingService.onModerationPolicyFromPush = null;
     FirebaseMessagingService.onPushOpened = null;
+    FirebaseMessagingService.onBackgroundPush = null;
     _registered = false;
   }
 
@@ -102,6 +126,30 @@ class AppPushCoordinator {
     required String source,
   }) {
     return _onModerationPolicy(snapshot, source: source);
+  }
+
+  Future<void> _handleBackgroundPush(Map<String, dynamic> data) async {
+    final payload = FirebasePushPayload.fromMap(data);
+    final deadline =
+        FirebasePushCallbackRegistry.backgroundDeadline ??
+        DateTime.now().add(const Duration(seconds: 20));
+    await _messageSync.requestSync(
+      trigger: BackgroundMessageSyncTrigger.pushWakeup,
+      relayServers: <String>{
+        ...payload.relayServers,
+        ...payload.availableRelayServers,
+      }.toList(growable: false),
+      retryForRelayVisibility:
+          payload.isMessageWakeup || payload.isControlWakeup,
+      deadline: deadline,
+      cancellation: FirebasePushCallbackRegistry.backgroundCancellation,
+      afterWakePoll: _drainGroupKeyAcknowledgements,
+    );
+    if (DateTime.now().isBefore(deadline) &&
+        FirebasePushCallbackRegistry.backgroundCancellation?.isCancelled !=
+            true) {
+      await _refreshAfterMessageSync(payload);
+    }
   }
 
   Future<void> _handlePushOpened(
@@ -133,13 +181,22 @@ class AppPushCoordinator {
           return;
         }
         _showCallsTab();
-        unawaited(_refreshMissedCallsBadge(markSeen: true));
+        unawaited(_refreshMissedCallsBadge(markSeen: false));
         unawaited(_syncCallRoute(_calls.callState));
       }
       return;
     }
     await _pollRelayForOpenedPush(pushPayload, source: source);
-    if (source == 'foreground') {
+    // Only the OS notification-open callback carries explicit user intent.
+    // Native fallback may contain a delivery retained during startup.
+    if (source != 'opened') {
+      return;
+    }
+    if (pushPayload.isControlWakeup) {
+      return;
+    }
+    if (pushPayload.isMessageWakeup) {
+      await _openChatFromPush(pushPayload);
       return;
     }
     _showChatsTab();
@@ -160,59 +217,32 @@ class AppPushCoordinator {
       'hints=${hintedRelayServers.length} hintServers=$hintedRelayServers',
       name: 'app_push',
     );
-    var fetchedCount = 0;
-    if (hintedRelayServers.isNotEmpty) {
+    await _messageSync.requestSync(
+      trigger: source == 'foreground'
+          ? BackgroundMessageSyncTrigger.foregroundPush
+          : BackgroundMessageSyncTrigger.pushWakeup,
+      relayServers: hintedRelayServers,
+      retryForRelayVisibility:
+          source != 'foreground' && pushPayload.isMessageWakeup,
+    );
+    await _refreshAfterMessageSync(pushPayload);
+  }
+
+  Future<void> _refreshAfterMessageSync(FirebasePushPayload payload) async {
+    if (payload.isControlWakeup) {
+      if (payload.groupId.isNotEmpty && payload.groupKeyVersionHint != null) {
+        _refreshGroupKeyProjection?.call(payload.groupId);
+      }
+      return;
+    }
+    if (payload.isMessageWakeup && payload.groupId.isNotEmpty) {
       try {
-        fetchedCount += await _network.pollRelay(
-          relayServers: hintedRelayServers,
-        );
-      } catch (error, stackTrace) {
-        AppFileLogger.log(
-          '[app_push] push open hinted pollRelay failed '
-          'type=${pushPayload.type} source=$source '
-          'hints=${hintedRelayServers.length} error=$error',
-          name: 'app_push',
-          error: error,
-          stackTrace: stackTrace,
-        );
+        await _reconcileGroupMessages?.call(payload.groupId);
+      } catch (_) {
+        // Chat history records the classified failure. Badge refresh and any
+        // explicit notification-open action still proceed.
       }
     }
-    try {
-      fetchedCount += await _network.pollRelay();
-    } catch (error, stackTrace) {
-      AppFileLogger.log(
-        '[app_push] push open full pollRelay failed '
-        'type=${pushPayload.type} source=$source error=$error',
-        name: 'app_push',
-        error: error,
-        stackTrace: stackTrace,
-      );
-    }
-    if (source == 'foreground') {
-      await Future<void>.delayed(const Duration(milliseconds: 350));
-      try {
-        fetchedCount += await _network.pollRelay(
-          relayServers: hintedRelayServers.isEmpty ? null : hintedRelayServers,
-        );
-      } catch (error, stackTrace) {
-        AppFileLogger.log(
-          '[app_push] push foreground retry pollRelay failed '
-          'type=${pushPayload.type} hints=${hintedRelayServers.length} '
-          'error=$error',
-          name: 'app_push',
-          error: error,
-          stackTrace: stackTrace,
-        );
-      }
-    }
-    if (pushPayload.relayMessageId.isNotEmpty && fetchedCount == 0) {
-      AppFileLogger.log(
-        '[app_push] push relay poll miss type=${pushPayload.type} '
-        'source=$source group=${pushPayload.groupId} '
-        'relayMessage=${pushPayload.relayMessageId} '
-        'hints=${hintedRelayServers.length} hintServers=$hintedRelayServers',
-        name: 'app_push',
-      );
-    }
+    await _refreshDurableBadge();
   }
 }

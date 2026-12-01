@@ -5,6 +5,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const appStringsFr = <String, String>{
+  'storageMigrationTitle': 'Préparation du stockage sécurisé',
+  'storageMigrationDescription':
+      'Transfert des messages et fichiers vers le stockage sécurisé. Les discussions seront accessibles après vérification et nettoyage des anciennes données.',
+  'storageMigrationKeepOpen':
+      'Gardez l’application ouverte jusqu’à la fin. En cas d’interruption, le transfert reprendra en toute sécurité au prochain lancement.',
+  'storageMigrationFailure':
+      'La préparation n’a pas pu aboutir. Libérez de l’espace si nécessaire et réessayez. Le travail confirmé est conservé.',
+  'storageMigrationStage_analysis': 'Analyse',
+  'storageMigrationStage_transfer': 'Transfert',
+  'storageMigrationStage_validation': 'Vérification',
+  'storageMigrationStage_cleanup': 'Nettoyage',
+  'storageMigrationStage_complete': 'Terminé',
+  'storageMigrationItems': 'Lot actuel : {done} objets sur {total}',
+  'storageMigrationFiles':
+      'Fichiers multimédias : {done} sur {total}, {remaining} restants',
+  'storageMigrationBytes': 'Confirmé : {done} sur {total} octets',
   'contacts': 'Contacts',
   'chats': 'Discussions',
   'calls': 'Appels',
@@ -21,16 +37,25 @@ const appStringsFr = <String, String>{
   'approve': 'Autoriser',
   'reject': 'Refuser',
   'name': 'Nom',
+  'username': 'Nom d’utilisateur',
   'peerlinkName': 'Nom dans PeerLink',
   'peerlinkNameHint': 'Vos contacts verront ce nom.',
   'profileAbout': 'À propos de moi',
   'profileAboutHint': 'Parlez un peu de vous.',
   'peerProfile': 'Profil',
   'groupInfo': 'Informations du groupe',
+  'groupKeyDelivery': 'Distribution de la clé',
+  'groupKeyRotate': 'Actualiser la clé du groupe',
+  'groupKeyRotateConfirm':
+      'Créer une nouvelle version de la clé et l’envoyer aux membres ? L’historique est conservé.',
+  'groupKeyRotateFailed':
+      'Impossible d’actualiser la clé. Vérifiez la version actuelle.',
   'groupOwner': 'Propriétaire',
   'groupAdmin': 'Administrateur',
   'aboutUser': 'À propos de l’utilisateur',
   'messageNotifications': 'Notifications de messages',
+  'notificationTextPreview':
+      'Afficher le texte des messages dans les notifications',
   'callNotifications': 'Notifications d’appels',
   'notificationsOn': 'Activées',
   'notificationsMuted': 'En sourdine',
@@ -362,7 +387,7 @@ const appStringsFr = <String, String>{
   'cropAvatar': 'Recadrer l’avatar',
   'imageLoadError': 'Impossible de charger l’image',
   'avatarCropInstruction':
-      'Déplacez et zoomez l’image. La zone dans le cercle deviendra l’avatar.',
+      'Déplacez et zoomez l’image. La zone dans le cadre deviendra l’avatar.',
   'apply': 'Appliquer',
   'frontCameraOpenError': 'Impossible d’ouvrir la caméra frontale : {error}',
   'captureError': 'Impossible de prendre une photo : {error}',
@@ -440,6 +465,7 @@ const appStringsFr = <String, String>{
   'retryDownload': 'Nouvelle tentative',
   'downloadError': 'Erreur de téléchargement',
   'downloadInProgress': 'Téléchargement',
+  'tapToDownload': 'Appuyez pour télécharger',
   'decryptingMedia': 'Déchiffrement',
   'savingMedia': 'Enregistrement',
   'decryptError': 'Erreur de déchiffrement',
@@ -452,8 +478,11 @@ const appStringsFr = <String, String>{
   'file': 'Fichier',
   'message': 'Message',
   'groupMembers': 'Membres : {count}',
+  'groupMembershipActive': 'Vous êtes membre du groupe',
+  'groupMembershipInactive': 'Vous n’êtes pas membre du groupe',
   'addParticipants': 'Ajouter des participants',
   'removeParticipants': 'Retirer des participants',
+  'administrators': 'Administrateurs',
   'renameChat': 'Renommer la discussion',
   'addAvatar': 'Ajouter un avatar',
   'deleteDialog': 'Supprimer le dialogue',
@@ -536,6 +565,8 @@ const appStringsFr = <String, String>{
   'loadedOlderMessages': '{count} messages précédents chargés',
   'firstMessages': 'Ce sont les premiers messages',
   'mediaStillLoading': 'Le fichier média est encore en chargement.',
+  'relayFileExpired':
+      'Le délai de téléchargement du fichier a expiré (24 heures).',
   'mediaUnavailable': 'Le fichier média n’est pas disponible sur cet appareil.',
   'fileUnavailableOpen': 'Le fichier ne peut pas être ouvert.',
   'fileTooLarge': 'Les fichiers de plus de 1 Go ne sont pas pris en charge.',

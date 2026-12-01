@@ -2,11 +2,11 @@
 
 Project: PeerLink X
 
-Version: 3.14.3
+Version: 4.0.15
 
-Build: 2026092202
+Build: 2026112802
 
-Source tag: source-v3.14.3-build-2026092202
+Source tag: source-v4.0.15-build-2026112802
 
 License: MPL-2.0
 

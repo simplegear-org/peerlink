@@ -572,6 +572,13 @@ bool _isApprovedCrossFeatureContract(String? path) {
 }
 
 const _approvedCrossFeatureContracts = {
+  // Typed notification preference port; no concrete storage or presentation.
+  'lib/features/notifications/application/notification_preview_preferences.dart',
+  // Existing media application port and its lease value, no storage implementation.
+  'lib/features/media/application/local_media_access.dart',
+  // Pure bounded media port (abstract interface), not a concrete implementation.
+  'lib/features/media/application/bounded_media_storage.dart',
+  'lib/features/profile/application/peer_display_name_api.dart',
   'lib/features/contacts/application/contact_profile_api.dart',
   'lib/features/contacts/domain/contact.dart',
   'lib/features/moderation/application/access_policy_api.dart',

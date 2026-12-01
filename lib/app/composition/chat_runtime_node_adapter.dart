@@ -22,40 +22,61 @@ import 'package:peerlink/core/turn/turn_allocator.dart';
 import 'package:peerlink/core/turn/turn_server_config.dart';
 import 'package:peerlink/features/chat/application/chat_runtime_api.dart';
 
+import 'package:peerlink/core/node/node_capability_apis.dart';
+
 class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
-  const ChatRuntimeNodeAdapter(this._facade);
+  const ChatRuntimeNodeAdapter(NodeFacade facade)
+    : identity = facade,
+      messaging = facade,
+      network = facade,
+      calls = facade,
+      moderation = facade,
+      events = facade;
 
-  final NodeFacade _facade;
-
+  const ChatRuntimeNodeAdapter.ports({
+    required this.identity,
+    required this.messaging,
+    required this.network,
+    required this.calls,
+    required this.moderation,
+    required this.events,
+  });
+  final IdentityApi identity;
+  final MessagingApi messaging;
+  final NetworkApi network;
+  final CallsApi calls;
+  final ModerationApi moderation;
+  final RuntimeEventsApi events;
   @override
-  String get peerId => _facade.peerId;
+  String get peerId => identity.peerId;
   @override
-  String get accountId => _facade.accountId;
+  String get accountId => identity.accountId;
   @override
-  String get activeAccountId => _facade.activeAccountId;
+  String get activeAccountId => identity.activeAccountId;
   @override
-  String get homeAccountId => _facade.homeAccountId;
+  String get homeAccountId => identity.homeAccountId;
   @override
-  String get deviceId => _facade.deviceId;
+  String get deviceId => identity.deviceId;
   @override
-  AccountIdentity get accountIdentity => _facade.accountIdentity;
+  AccountIdentity get accountIdentity => identity.accountIdentity;
   @override
-  String? get endpointId => _facade.endpointId;
+  String? get endpointId => identity.endpointId;
   @override
-  String? get fcmTokenHash => _facade.fcmTokenHash;
+  String? get fcmTokenHash => identity.fcmTokenHash;
   @override
-  Map<String, dynamic> get identityBundleV3Json => _facade.identityBundleV3Json;
+  Map<String, dynamic> get identityBundleV3Json =>
+      identity.identityBundleV3Json;
 
   @override
   Future<String> signInviteManifest(Map<String, dynamic> manifest) =>
-      _facade.signInviteManifest(manifest);
+      identity.signInviteManifest(manifest);
 
   @override
   Future<bool> trustPeerIdentityBundleV3(
     Map<String, dynamic> bundle, {
     String? expectedPeerId,
   }) {
-    return _facade.trustPeerIdentityBundleV3(
+    return identity.trustPeerIdentityBundleV3(
       bundle,
       expectedPeerId: expectedPeerId,
     );
@@ -63,22 +84,22 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
 
   @override
   Future<AccountIdentity> mergeAccountIdentity(AccountIdentity incoming) =>
-      _facade.mergeAccountIdentity(incoming);
+      identity.mergeAccountIdentity(incoming);
 
   @override
   Future<AccountIdentity> resetToNewLocalAccount() =>
-      _facade.resetToNewLocalAccount();
+      identity.resetToNewLocalAccount();
 
   @override
   Future<void> clearPersistedIdentity({required bool preserveDeviceKeys}) =>
-      _facade.clearPersistedIdentity(preserveDeviceKeys: preserveDeviceKeys);
+      identity.clearPersistedIdentity(preserveDeviceKeys: preserveDeviceKeys);
 
   @override
   Future<AccountIdentity> issueApprovedPairingAccountIdentity({
     required AccountDeviceIdentity requestedDevice,
     required String sessionId,
   }) {
-    return _facade.issueApprovedPairingAccountIdentity(
+    return identity.issueApprovedPairingAccountIdentity(
       requestedDevice: requestedDevice,
       sessionId: sessionId,
     );
@@ -90,7 +111,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     required String expectedSessionId,
     required String expectedAccountId,
   }) {
-    return _facade.applyApprovedPairingAccountIdentity(
+    return identity.applyApprovedPairingAccountIdentity(
       incoming: incoming,
       expectedSessionId: expectedSessionId,
       expectedAccountId: expectedAccountId,
@@ -101,7 +122,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
   Future<AccountIdentity> issueRevokedAccountIdentity({
     required Iterable<String> revokedDeviceIds,
   }) {
-    return _facade.issueRevokedAccountIdentity(
+    return identity.issueRevokedAccountIdentity(
       revokedDeviceIds: revokedDeviceIds,
     );
   }
@@ -113,7 +134,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     required Iterable<String> affectedDeviceIds,
     required int updatedAtMs,
   }) {
-    return _facade.signAccountMembershipUpdate(
+    return this.identity.signAccountMembershipUpdate(
       identity: identity,
       action: action,
       affectedDeviceIds: affectedDeviceIds,
@@ -130,7 +151,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     required int updatedAtMs,
     required String signature,
   }) {
-    return _facade.applyAccountMembershipUpdate(
+    return identity.applyAccountMembershipUpdate(
       incoming: incoming,
       actorDeviceId: actorDeviceId,
       action: action,
@@ -142,16 +163,28 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
 
   @override
   Future<void> submitModerationReport(Map<String, dynamic> report) =>
-      _facade.submitModerationReport(report);
+      moderation.submitModerationReport(report);
 
   @override
   Future<void> submitModerationAppeal(String text) =>
-      _facade.submitModerationAppeal(text);
+      moderation.submitModerationAppeal(text);
 
   @override
   Future<Map<String, dynamic>?> fetchModerationStatus() =>
-      _facade.fetchModerationStatus();
+      moderation.fetchModerationStatus();
 
+  @override
+  Future<List<Map<String, dynamic>>> issueRelayGroupAdminDelegations({
+    required String groupId,
+    required String ownerPeerId,
+    required List<String> adminPeerIds,
+    required int delegationVersion,
+  }) => messaging.issueRelayGroupAdminDelegations(
+    groupId: groupId,
+    ownerPeerId: ownerPeerId,
+    adminPeerIds: adminPeerIds,
+    delegationVersion: delegationVersion,
+  );
   @override
   Future<ChatSendReceipt> sendPayload(
     String targetId, {
@@ -170,7 +203,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     String? replyToTextPreview,
     String? replyToKind,
   }) {
-    return _facade.sendPayload(
+    return messaging.sendPayload(
       targetId,
       targetKind: targetKind,
       recipients: recipients,
@@ -194,11 +227,23 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     required String groupId,
     required String ownerPeerId,
     required List<String> memberPeerIds,
+    int? delegationVersion,
+    List<String> adminPeerIds = const <String>[],
+    String? memberAction,
+    List<String> changedPeerIds = const <String>[],
+    Map<String, dynamic>? adminDelegation,
+    bool requireConfirmation = false,
   }) {
-    return _facade.updateRelayGroupMembers(
+    return messaging.updateRelayGroupMembers(
       groupId: groupId,
       ownerPeerId: ownerPeerId,
       memberPeerIds: memberPeerIds,
+      delegationVersion: delegationVersion,
+      adminPeerIds: adminPeerIds,
+      memberAction: memberAction,
+      changedPeerIds: changedPeerIds,
+      adminDelegation: adminDelegation,
+      requireConfirmation: requireConfirmation,
     );
   }
 
@@ -217,7 +262,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     })?
     onProgress,
   }) {
-    return _facade.uploadBlob(
+    return messaging.uploadBlob(
       scopeKind: scopeKind,
       targetId: targetId,
       fileName: fileName,
@@ -242,7 +287,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
       required String status,
     })?
     onProgress,
-  }) => _facade.uploadBlobWithReceipt(
+  }) => messaging.uploadBlobWithReceipt(
     scopeKind: scopeKind,
     targetId: targetId,
     fileName: fileName,
@@ -263,7 +308,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     })?
     onProgress,
   }) {
-    return _facade.downloadBlob(
+    return messaging.downloadBlob(
       blobId,
       relayServers: relayServers,
       onProgress: onProgress,
@@ -272,14 +317,14 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
 
   @override
   Future<Uint8List> encryptDirectBytes(String peerId, Uint8List plainBytes) =>
-      _facade.encryptDirectBytes(peerId, plainBytes);
+      messaging.encryptDirectBytes(peerId, plainBytes);
 
   @override
   Future<Uint8List> decryptDirectBytes(
     String peerId,
     Uint8List encryptedBytes,
   ) {
-    return _facade.decryptDirectBytes(peerId, encryptedBytes);
+    return messaging.decryptDirectBytes(peerId, encryptedBytes);
   }
 
   @override
@@ -288,7 +333,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     required String targetId,
     required String messageId,
   }) {
-    return _facade.discardPendingPayload(
+    return messaging.discardPendingPayload(
       targetKind: targetKind,
       targetId: targetId,
       messageId: messageId,
@@ -297,7 +342,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
 
   @override
   Future<void> sendDeleteMessage(String peerId, String messageId) =>
-      _facade.sendDeleteMessage(peerId, messageId);
+      messaging.sendDeleteMessage(peerId, messageId);
 
   @override
   Future<void> sendPlainControlMessage(
@@ -305,7 +350,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     required String kind,
     required String text,
   }) {
-    return _facade.sendPlainControlMessage(peerId, kind: kind, text: text);
+    return messaging.sendPlainControlMessage(peerId, kind: kind, text: text);
   }
 
   @override
@@ -314,7 +359,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     required String kind,
     required String text,
   }) {
-    return _facade.sendControlMessage(peerId, kind: kind, text: text);
+    return messaging.sendControlMessage(peerId, kind: kind, text: text);
   }
 
   @override
@@ -339,7 +384,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     })
     onProgress,
   }) {
-    return _facade.sendFile(
+    return messaging.sendFile(
       peerId,
       messageId: messageId,
       fileName: fileName,
@@ -362,86 +407,86 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     required String directPeerId,
     required AccountMembershipUpdatePayload update,
   }) {
-    return _facade.sendAccountMembershipUpdatePushEvent(
+    return network.sendAccountMembershipUpdatePushEvent(
       directPeerId: directPeerId,
       update: update,
     );
   }
 
   @override
-  Future<void> connectToPeer(String peerId) => _facade.connectToPeer(peerId);
+  Future<void> connectToPeer(String peerId) => network.connectToPeer(peerId);
   @override
-  List<String> get bootstrapServers => _facade.bootstrapServers;
+  List<String> get bootstrapServers => network.bootstrapServers;
   @override
-  List<String> get relayServers => _facade.relayServers;
+  List<String> get relayServers => network.relayServers;
   @override
   List<RelayServerStatus> get relayServerStatuses =>
-      _facade.relayServerStatuses;
+      network.relayServerStatuses;
   @override
-  List<TurnServerConfig> get turnServers => _facade.turnServers;
+  List<TurnServerConfig> get turnServers => network.turnServers;
   @override
   List<String> get connectedBootstrapServers =>
-      _facade.connectedBootstrapServers;
+      network.connectedBootstrapServers;
   @override
-  bool? turnServerHealthy(String url) => _facade.turnServerHealthy(url);
+  bool? turnServerHealthy(String url) => network.turnServerHealthy(url);
   @override
-  TurnAllocator get turnAllocator => _facade.turnAllocator;
+  TurnAllocator get turnAllocator => network.turnAllocator;
   @override
-  String? get activeBootstrapServer => _facade.activeBootstrapServer;
+  String? get activeBootstrapServer => network.activeBootstrapServer;
   @override
   SignalingConnectionStatus get bootstrapConnectionStatus =>
-      _facade.bootstrapConnectionStatus;
+      network.bootstrapConnectionStatus;
   @override
   Stream<SignalingConnectionStatus> get bootstrapConnectionStatusStream =>
-      _facade.bootstrapConnectionStatusStream;
+      network.bootstrapConnectionStatusStream;
   @override
-  String? get bootstrapLastError => _facade.bootstrapLastError;
+  String? get bootstrapLastError => network.bootstrapLastError;
   @override
   Stream<String?> get bootstrapLastErrorStream =>
-      _facade.bootstrapLastErrorStream;
+      network.bootstrapLastErrorStream;
   @override
   Stream<List<String>> get discoveredPeersStream =>
-      _facade.discoveredPeersStream;
+      network.discoveredPeersStream;
   @override
   Stream<PeerPresenceUpdate> get peerPresenceStream =>
-      _facade.peerPresenceStream;
+      network.peerPresenceStream;
   @override
-  bool isPeerOnline(String peerId) => _facade.isPeerOnline(peerId);
+  bool isPeerOnline(String peerId) => network.isPeerOnline(peerId);
   @override
-  DateTime? peerLastSeenAt(String peerId) => _facade.peerLastSeenAt(peerId);
+  DateTime? peerLastSeenAt(String peerId) => network.peerLastSeenAt(peerId);
   @override
   Future<void> addBootstrapServer(String endpoint) =>
-      _facade.addBootstrapServer(endpoint);
+      network.addBootstrapServer(endpoint);
   @override
   Future<void> removeBootstrapServer(String endpoint) =>
-      _facade.removeBootstrapServer(endpoint);
+      network.removeBootstrapServer(endpoint);
   @override
   Future<void> configureBootstrapServers(List<String> endpoints) =>
-      _facade.configureBootstrapServers(endpoints);
+      network.configureBootstrapServers(endpoints);
   @override
   Future<void> addRelayServer(String endpoint) =>
-      _facade.addRelayServer(endpoint);
+      network.addRelayServer(endpoint);
   @override
   Future<void> removeRelayServer(String endpoint) =>
-      _facade.removeRelayServer(endpoint);
+      network.removeRelayServer(endpoint);
   @override
   Future<void> configureRelayServers(List<String> endpoints) =>
-      _facade.configureRelayServers(endpoints);
+      network.configureRelayServers(endpoints);
   @override
   Future<void> configureTurnServers(List<TurnServerConfig> servers) =>
-      _facade.configureTurnServers(servers);
+      network.configureTurnServers(servers);
   @override
-  Future<void> updateFcmToken(String? token) => _facade.updateFcmToken(token);
+  Future<void> updateFcmToken(String? token) => network.updateFcmToken(token);
   @override
   Future<void> registerPushDeviceToken(String? token, {bool force = false}) =>
-      _facade.registerPushDeviceToken(token, force: force);
+      network.registerPushDeviceToken(token, force: force);
   @override
   Future<void> syncPushDeviceState({
     required String reason,
     bool forceRegister = false,
     bool forcePolicy = true,
   }) {
-    return _facade.syncPushDeviceState(
+    return network.syncPushDeviceState(
       reason: reason,
       forceRegister: forceRegister,
       forcePolicy: forcePolicy,
@@ -450,27 +495,27 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
 
   @override
   Future<void> unregisterPushDeviceToken(String token) =>
-      _facade.unregisterPushDeviceToken(token);
+      network.unregisterPushDeviceToken(token);
   @override
   Future<void> registerVoipDeviceToken(String token) =>
-      _facade.registerVoipDeviceToken(token);
+      network.registerVoipDeviceToken(token);
   @override
   Future<void> unregisterVoipDeviceToken(String token) =>
-      _facade.unregisterVoipDeviceToken(token);
+      network.unregisterVoipDeviceToken(token);
   @override
   Future<void> syncPushAccessPolicy({
     required String reason,
     bool force = false,
   }) {
-    return _facade.syncPushAccessPolicy(reason: reason, force: force);
+    return network.syncPushAccessPolicy(reason: reason, force: force);
   }
 
   @override
   Future<void> retryPendingPushAccessPolicySync({required String reason}) =>
-      _facade.retryPendingPushAccessPolicySync(reason: reason);
+      network.retryPendingPushAccessPolicySync(reason: reason);
   @override
   Future<void> retryPendingPushDeviceStateSync({required String reason}) =>
-      _facade.retryPendingPushDeviceStateSync(reason: reason);
+      network.retryPendingPushDeviceStateSync(reason: reason);
   @override
   Future<void> sendGroupPushEvent({
     required String groupId,
@@ -482,13 +527,15 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     String? relayScopeKind,
     String? relayBlobId,
     String? relayMessageId,
+    int? keyVersion,
   }) {
-    return _facade.sendGroupPushEvent(
+    return network.sendGroupPushEvent(
       groupId: groupId,
       messageId: messageId,
       recipientUserIds: recipientUserIds,
       relayServers: relayServers,
       notificationType: notificationType,
+      keyVersion: keyVersion,
       relayServerId: relayServerId,
       relayScopeKind: relayScopeKind,
       relayBlobId: relayBlobId,
@@ -508,7 +555,7 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     String? relayMessageId,
     Map<String, dynamic>? data,
   }) {
-    return _facade.sendDirectPushEvent(
+    return network.sendDirectPushEvent(
       directPeerId: directPeerId,
       messageId: messageId,
       relayServers: relayServers,
@@ -523,38 +570,38 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
 
   @override
   Future<int> pollRelay({List<String>? relayServers}) =>
-      _facade.pollRelay(relayServers: relayServers);
+      network.pollRelay(relayServers: relayServers);
 
   @override
-  CallState get callState => _facade.callState;
+  CallState get callState => calls.callState;
   @override
-  Stream<CallState> get callStateStream => _facade.callStateStream;
+  Stream<CallState> get callStateStream => calls.callStateStream;
   @override
-  Future<void> startCall(String peerId) => _facade.startCall(peerId);
+  Future<void> startCall(String peerId) => calls.startCall(peerId);
   @override
-  Future<void> startVideoCall(String peerId) => _facade.startVideoCall(peerId);
+  Future<void> startVideoCall(String peerId) => calls.startVideoCall(peerId);
   @override
-  Future<void> acceptIncomingCall() => _facade.acceptIncomingCall();
+  Future<void> acceptIncomingCall() => calls.acceptIncomingCall();
   @override
-  Future<void> rejectIncomingCall() => _facade.rejectIncomingCall();
+  Future<void> rejectIncomingCall() => calls.rejectIncomingCall();
   @override
-  Future<void> endCall() => _facade.endCall();
+  Future<void> endCall() => calls.endCall();
   @override
-  Future<void> toggleCallMuted() => _facade.toggleCallMuted();
+  Future<void> toggleCallMuted() => calls.toggleCallMuted();
   @override
-  Future<void> toggleCallVideo() => _facade.toggleCallVideo();
+  Future<void> toggleCallVideo() => calls.toggleCallVideo();
   @override
-  Future<void> flipCallCamera() => _facade.flipCallCamera();
+  Future<void> flipCallCamera() => calls.flipCallCamera();
   @override
   Future<void> setCallSpeakerOn(bool enabled) =>
-      _facade.setCallSpeakerOn(enabled);
+      calls.setCallSpeakerOn(enabled);
   @override
   Future<void> presentIncomingCallFromPush({
     required String peerId,
     required String callId,
     CallMediaType mediaType = CallMediaType.audio,
   }) {
-    return _facade.presentIncomingCallFromPush(
+    return calls.presentIncomingCallFromPush(
       peerId: peerId,
       callId: callId,
       mediaType: mediaType,
@@ -566,20 +613,20 @@ class ChatRuntimeNodeAdapter implements ChatRuntimeApi {
     required String peerId,
     required String callId,
   }) {
-    return _facade.endCallFromRemotePush(peerId: peerId, callId: callId);
+    return calls.endCallFromRemotePush(peerId: peerId, callId: callId);
   }
 
   @override
-  Stream<NetworkEvent> get messageEvents => _facade.messageEvents;
+  Stream<NetworkEvent> get messageEvents => events.messageEvents;
   @override
   NetworkEventHandlerRegistration addMessageEventHandler(
     NetworkEventHandler handler,
   ) {
-    return _facade.addMessageEventHandler(handler);
+    return events.addMessageEventHandler(handler);
   }
 
   @override
-  Stream<String> get peerConnectedStream => _facade.peerConnectedStream;
+  Stream<String> get peerConnectedStream => events.peerConnectedStream;
   @override
-  Stream<String> get peerDisconnectedStream => _facade.peerDisconnectedStream;
+  Stream<String> get peerDisconnectedStream => events.peerDisconnectedStream;
 }

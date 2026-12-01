@@ -97,5 +97,19 @@
    <ArchiveAction
       buildConfiguration = "Release"
       revealArchiveInOrganizer = "YES">
+      <PostActions>
+         <ExecutionAction ActionType = "Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction">
+            <ActionContent title = "Collect UUID-matched framework symbols"
+               scriptText = "python3 &quot;$SRCROOT/../tool/collect_ios_archive_symbols.py&quot; &quot;$ARCHIVE_PATH&quot; --products &quot;$BUILT_PRODUCTS_DIR&quot;&#10;">
+               <EnvironmentBuildable>
+                  <BuildableReference BuildableIdentifier = "primary"
+                     BlueprintIdentifier = "97C146ED1CF9000F007C117D"
+                     BuildableName = "Runner.app" BlueprintName = "Runner"
+                     ReferencedContainer = "container:Runner.xcodeproj">
+                  </BuildableReference>
+               </EnvironmentBuildable>
+            </ActionContent>
+         </ExecutionAction>
+      </PostActions>
    </ArchiveAction>
 </Scheme>

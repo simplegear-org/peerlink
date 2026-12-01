@@ -7,6 +7,7 @@
 package org.simplegear.peerlinkapp
 
 import android.content.Context
+import org.simplegear.peerlink_storage_protection.ProtectedPreferences
 
 object PeerlinkAccessControl {
     private const val PREFS_NAME = "peerlink_access_control"
@@ -17,7 +18,7 @@ object PeerlinkAccessControl {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .toSet()
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        ProtectedPreferences.open(context, PREFS_NAME)
             .edit()
             .putStringSet(BLOCKED_PEERS_KEY, normalized)
             .apply()
@@ -28,8 +29,13 @@ object PeerlinkAccessControl {
         if (normalized.isEmpty()) {
             return false
         }
-        val peers = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getStringSet(BLOCKED_PEERS_KEY, emptySet()) ?: emptySet()
-        return peers.contains(normalized)
+        return try {
+            val peers = ProtectedPreferences.open(context, PREFS_NAME)
+                .getStringSet(BLOCKED_PEERS_KEY, emptySet()) ?: emptySet()
+            peers.contains(normalized)
+        } catch (_: RuntimeException) {
+            android.util.Log.w("PeerLinkAccess", "Native access policy unavailable")
+            true
+        }
     }
 }

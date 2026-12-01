@@ -8,7 +8,7 @@ import 'dart:typed_data';
 import 'dart:convert';
 import 'package:cryptography/cryptography.dart';
 
-import '../runtime/secure_storage_wrapper.dart';
+import 'secret_store.dart';
 import 'identity_service.dart';
 import 'peer_identity_bundle_v3.dart';
 import 'session_crypto.dart';
@@ -37,18 +37,22 @@ abstract class PeerIdentityStore {
 }
 
 class SecurePeerIdentityStore implements PeerIdentityStore {
-  const SecurePeerIdentityStore();
+  const SecurePeerIdentityStore({
+    SecretStore secrets = const PlatformSecretStore(),
+  }) : _secrets = secrets;
+
+  final SecretStore _secrets;
 
   static const String _prefix = 'peerlink.peer_identity.v1.';
 
   @override
   Future<String?> read(String peerId) {
-    return SecureStorageWrapper.read('$_prefix$peerId');
+    return _secrets.read('$_prefix$peerId');
   }
 
   @override
   Future<void> write(String peerId, String value) {
-    return SecureStorageWrapper.write('$_prefix$peerId', value);
+    return _secrets.write('$_prefix$peerId', value);
   }
 }
 
@@ -93,14 +97,16 @@ class SessionManager {
           )) {
         return;
       }
-      existing.sharedKey = null;
-      existing.established = false;
     }
     await _persistPeerIdentity(
       peerId,
       signingPublicKey: signingPublicKey,
       agreementPublicKey: agreementPublicKey,
     );
+    if (existing != null) {
+      existing.sharedKey = null;
+      existing.established = false;
+    }
   }
 
   Future<bool> trustPeerIdentityBundleV3(
@@ -117,10 +123,12 @@ class SessionManager {
         bundle.peerId != normalizedExpected) {
       return false;
     }
+    late SimplePublicKey signingPublicKey;
+    late SimplePublicKey agreementPublicKey;
     try {
       final signingBytes = base64Decode(bundle.signingPublicKey);
       final agreementBytes = base64Decode(bundle.agreementPublicKey);
-      final signingPublicKey = SimplePublicKey(
+      signingPublicKey = SimplePublicKey(
         signingBytes,
         type: KeyPairType.ed25519,
       );
@@ -136,18 +144,21 @@ class SessionManager {
       if (!verified) {
         return false;
       }
-      await trustPeerIdentity(
-        peerId: bundle.peerId,
-        signingPublicKey: signingPublicKey,
-        agreementPublicKey: SimplePublicKey(
-          agreementBytes,
-          type: KeyPairType.x25519,
-        ),
+      agreementPublicKey = SimplePublicKey(
+        agreementBytes,
+        type: KeyPairType.x25519,
       );
-      return true;
     } catch (_) {
       return false;
     }
+    // Validation failures are false; durable trust failures must propagate to
+    // reliable handling so a secure-store outage cannot be mistaken for trust.
+    await trustPeerIdentity(
+      peerId: bundle.peerId,
+      signingPublicKey: signingPublicKey,
+      agreementPublicKey: agreementPublicKey,
+    );
+    return true;
   }
 
   Future<bool> ensureSession(String peerId) async {
@@ -344,6 +355,12 @@ class SessionManager {
       'signingPublicKey': base64Encode(signingPublicKey.bytes),
       'agreementPublicKey': base64Encode(agreementPublicKey.bytes),
     });
+    // A cold bounded runtime has no in-memory session yet. Replaying the same
+    // verified bundle must reuse its durable pin without a Keychain mutation;
+    // production NSE intentionally exposes read-only protected capabilities.
+    // Denied reads propagate. Missing/changed pins still require the existing
+    // durable write before a session may be trusted or invalidated.
+    if (await _peerIdentityStore.read(peerId) == payload) return;
     await _peerIdentityStore.write(peerId, payload);
   }
 

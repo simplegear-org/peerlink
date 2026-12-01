@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import 'dart:collection';
+import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
@@ -15,6 +16,37 @@ import '../../core/runtime/peer_access_control_service.dart';
 import '../models/contact.dart';
 
 class ContactsController extends ChangeNotifier implements ContactProfileApi {
+  final _nameUpdates = StreamController<String>.broadcast();
+  Map<String, String> _lastNames = {};
+  Stream<String> get nameUpdatesStream => _nameUpdates.stream;
+
+  @override
+  void notifyListeners() {
+    final names = {
+      for (final contact in _contacts) contact.peerId: contact.name,
+    };
+    for (final peerId in {..._lastNames.keys, ...names.keys}) {
+      if (_lastNames[peerId] != names[peerId]) _nameUpdates.add(peerId);
+    }
+    _lastNames = names;
+    super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    unawaited(
+      _nameUpdates.close().catchError((Object error, StackTrace stack) {
+        developer.log(
+          '[contacts] name stream cleanup failed',
+          name: 'contacts',
+          error: error,
+          stackTrace: stack,
+        );
+      }),
+    );
+    super.dispose();
+  }
+
   final ContactsRepository repository;
   final PeerAccessControlService accessControl;
   final void Function(String reason)? onAccessPolicyChanged;
@@ -137,23 +169,6 @@ class ContactsController extends ChangeNotifier implements ContactProfileApi {
       _contacts[index] = renamed;
     }
     await saveContact(renamed);
-    notifyListeners();
-    return true;
-  }
-
-  Future<bool> addDiscoveredPeer(String peerId) async {
-    final existing = _contacts.any((c) => c.peerId == peerId);
-    if (existing) {
-      return false;
-    }
-
-    final contact = Contact(
-      peerId: peerId,
-      name: peerId,
-      displayNameSource: ContactDisplayNameSource.peerIdFallback,
-    );
-    _contacts.add(contact);
-    await saveContact(contact);
     notifyListeners();
     return true;
   }

@@ -10,10 +10,10 @@ class StoragePeerRelayDirectory implements PeerRelayDirectory {
   static const String _key = 'peerlink.peer_relay_directory.v1';
   static const Duration _ttl = Duration(days: 30);
 
-  StoragePeerRelayDirectory({required SecureStorageBox settings})
+  StoragePeerRelayDirectory({required ApplicationStateBox settings})
     : _settings = settings;
 
-  final SecureStorageBox _settings;
+  final ApplicationStateBox _settings;
 
   @override
   List<String> freshRelayServersFor(String peerId) {

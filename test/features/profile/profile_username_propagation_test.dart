@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -22,6 +23,7 @@ class _Transport implements ProfileTransport {
   @override
   final String peerId;
   final sent = <({String peerId, String kind, String text})>[];
+  Object? sendError;
 
   @override
   Future<RelayBlobDownload> downloadBlob(String blobId) =>
@@ -33,6 +35,10 @@ class _Transport implements ProfileTransport {
     required String kind,
     required String text,
   }) async {
+    final error = sendError;
+    if (error != null) {
+      throw error;
+    }
     sent.add((peerId: peerId, kind: kind, text: text));
   }
 
@@ -76,9 +82,99 @@ void main() {
       contacts: contacts,
     );
     addTearDown(() async {
+      await service.dispose();
       await StorageService.resetForTesting();
       await root.delete(recursive: true);
     });
+  });
+
+  test('group peers receive profile once without becoming contacts', () async {
+    final events = StreamController<String>.broadcast();
+    var peers = <String>['local-peer', 'peer-new', 'peer-new'];
+    service.bindGroupPeers(
+      updates: events.stream,
+      peerIds: () => peers,
+      networkReady: () => true,
+    );
+    service.synchronizeGroupPeers();
+    events.add('group:test');
+    await Future<void>.delayed(Duration.zero);
+    expect(transport.sent.map((event) => event.peerId), ['peer-new']);
+    expect(contacts.contacts, isEmpty);
+
+    peers = [...peers, 'peer-next'];
+    events.add('group:test');
+    await Future<void>.delayed(Duration.zero);
+    expect(transport.sent.map((event) => event.peerId), [
+      'peer-new',
+      'peer-next',
+    ]);
+    transport.sent.clear();
+    await service.updateDisplayName('Updated name');
+    await Future<void>.delayed(Duration.zero);
+    expect(transport.sent.map((event) => event.peerId).toSet(), {
+      'peer-new',
+      'peer-next',
+    });
+    expect(
+      transport.sent.every(
+        (event) => jsonDecode(event.text)['username'] == 'Updated name',
+      ),
+      isTrue,
+    );
+    await events.close();
+  });
+
+  test('failed group bootstrap is bounded and stops on disposal', () async {
+    final diagnostics = <String>[];
+    await service.dispose();
+    service = ProfileMetadataService(
+      store: SettingsProfileStore(storage: storage),
+      peerMetadataStore: SettingsProfilePeerMetadataStore(storage: storage),
+      peerProfiles: SettingsPeerProfileStore(storage: storage),
+      transport: transport..sendError = StateError('offline'),
+      contacts: contacts,
+      diagnosticLogger: diagnostics.add,
+    );
+    final events = StreamController<String>.broadcast();
+    var ready = false;
+    service.bindGroupPeers(
+      updates: events.stream,
+      peerIds: () => ['peer-new'],
+      networkReady: () => ready,
+    );
+    service.synchronizeGroupPeers();
+    await Future<void>.delayed(Duration.zero);
+    expect(diagnostics, isEmpty);
+    ready = true;
+    for (var i = 0; i < 10; i++) {
+      events.add('group:test');
+      await Future<void>.delayed(Duration.zero);
+    }
+    expect(diagnostics, List.filled(3, 'profile_group_sync_failed'));
+    await service.dispose();
+    events.add('group:test');
+    await Future<void>.delayed(Duration.zero);
+    expect(diagnostics.length, 3);
+    await events.close();
+  });
+
+  test('non-contact profile changes publish presentation updates', () async {
+    final updates = <String>[];
+    final subscription = service.updatesStream.listen(updates.add);
+    await service.handleIncomingUsernameUpdate(
+      'peer-new',
+      jsonEncode({
+        'type': 'username_update',
+        'v': 1,
+        'username': 'New name',
+        'updatedAtMs': 200,
+      }),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(updates, ['peer-new']);
+    expect(contacts.contacts, isEmpty);
+    await subscription.cancel();
   });
 
   test(
@@ -108,6 +204,32 @@ void main() {
       expect(contacts.contacts.single.name, 'Alice');
       await Future<void>.delayed(Duration.zero);
       expect(jsonDecode(transport.sent.single.text)['about'], 'Local profile');
+    },
+  );
+
+  test(
+    'keeps local profile update after best-effort broadcast failure',
+    () async {
+      final diagnostics = <String>[];
+      service = ProfileMetadataService(
+        store: SettingsProfileStore(storage: storage),
+        peerMetadataStore: SettingsProfilePeerMetadataStore(storage: storage),
+        peerProfiles: SettingsPeerProfileStore(storage: storage),
+        transport: transport..sendError = StateError('offline'),
+        contacts: contacts,
+        diagnosticLogger: diagnostics.add,
+      );
+      await contacts.upsertInviteContact(peerId: 'peer-a', username: 'Old');
+
+      await service.updateDisplayName('Alice');
+      await Future<void>.delayed(Duration.zero);
+
+      expect(service.displayName, 'Alice');
+      expect(
+        SettingsProfileStore(storage: storage).profile.displayName,
+        'Alice',
+      );
+      expect(diagnostics, ['profile_broadcast_failed']);
     },
   );
 

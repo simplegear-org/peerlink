@@ -107,9 +107,6 @@ class ModerationApiClient {
       queryParameters: <String, String>{'peerId': normalizedPeerId},
     );
     final client = HttpClient();
-    if (uri.scheme.toLowerCase() == 'https') {
-      client.badCertificateCallback = (cert, host, port) => host == uri.host;
-    }
     try {
       final request = await client.getUrl(uri).timeout(_connectTimeout);
       final response = await request.close().timeout(_requestTimeout);
@@ -144,9 +141,6 @@ class ModerationApiClient {
     }
     final uri = baseUri.resolve(path);
     final client = HttpClient();
-    if (uri.scheme.toLowerCase() == 'https') {
-      client.badCertificateCallback = (cert, host, port) => host == uri.host;
-    }
     try {
       final request = await client.postUrl(uri).timeout(_connectTimeout);
       request.headers.contentType = ContentType.json;

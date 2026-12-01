@@ -7,6 +7,7 @@
 import 'dart:async';
 import 'package:peerlink/core/runtime/diagnostic_log.dart' as developer;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
@@ -21,9 +22,11 @@ import '../state/presence_service.dart';
 import '../state/settings_controller.dart';
 import '../localization/app_strings.dart';
 import '../theme/app_theme.dart';
+import '../performance/ui_performance_telemetry.dart';
 import '../widgets/server_config_import_dialog.dart';
 import '../widgets/compact_card_tile_styles.dart';
 import '../widgets/contact_tile.dart';
+import '../widgets/peer_display_name_builder.dart';
 import '../widgets/peer_avatar.dart';
 import 'chat_screen_helpers.dart';
 import 'chat_screen.dart';
@@ -37,11 +40,13 @@ class _ContactPresenceStatus extends StatefulWidget {
   final String peerId;
   final PresenceService presenceService;
   final DateTime? fallbackLastSeenAt;
+  final bool isVisible;
 
   const _ContactPresenceStatus({
     required this.peerId,
     required this.presenceService,
     required this.fallbackLastSeenAt,
+    required this.isVisible,
   });
 
   @override
@@ -49,44 +54,62 @@ class _ContactPresenceStatus extends StatefulWidget {
 }
 
 class _ContactPresenceStatusState extends State<_ContactPresenceStatus> {
-  StreamSubscription<String>? _presenceSubscription;
-  Timer? _refreshTimer;
+  late ValueListenable<PeerPresenceSnapshot> _snapshotListenable;
+  late PeerPresenceSnapshot _snapshot;
 
   @override
   void initState() {
     super.initState();
-    _presenceSubscription = widget.presenceService.updatesStream.listen((
-      peerId,
-    ) {
-      if (!mounted || peerId != widget.peerId) {
-        return;
-      }
-      setState(() {});
-    });
-    _refreshTimer = Timer.periodic(const Duration(minutes: 1), (_) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {});
-    });
+    _snapshotListenable = widget.presenceService.snapshotForPeer(widget.peerId);
+    _snapshot = _snapshotListenable.value;
+    _updateSubscription();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ContactPresenceStatus oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.presenceService != widget.presenceService ||
+        oldWidget.peerId != widget.peerId) {
+      _snapshotListenable.removeListener(_handleSnapshotChanged);
+      _snapshotListenable = widget.presenceService.snapshotForPeer(
+        widget.peerId,
+      );
+      _snapshot = _snapshotListenable.value;
+    }
+    if (oldWidget.isVisible != widget.isVisible ||
+        oldWidget.presenceService != widget.presenceService ||
+        oldWidget.peerId != widget.peerId) {
+      _updateSubscription();
+    }
+  }
+
+  void _updateSubscription() {
+    _snapshotListenable.removeListener(_handleSnapshotChanged);
+    if (widget.isVisible) {
+      _snapshot = _snapshotListenable.value;
+      _snapshotListenable.addListener(_handleSnapshotChanged);
+    }
+  }
+
+  void _handleSnapshotChanged() {
+    if (!mounted || !widget.isVisible) return;
+    setState(() => _snapshot = _snapshotListenable.value);
   }
 
   @override
   void dispose() {
-    _presenceSubscription?.cancel();
-    _refreshTimer?.cancel();
+    _snapshotListenable.removeListener(_handleSnapshotChanged);
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final text = ChatScreenHelpers.lastSeenLabel(
-      isPeerOnline: widget.presenceService.isPeerOnline(widget.peerId),
-      lastSeenAt: widget.presenceService.peerLastSeenAt(widget.peerId),
+      isPeerOnline: _snapshot.isOnline,
+      lastSeenAt: _snapshot.lastSeenAt,
       fallbackLastSeenAt: widget.fallbackLastSeenAt,
       strings: context.strings,
     );
-
     return Text(
       text,
       maxLines: 1,
@@ -99,6 +122,7 @@ class _ContactPresenceStatusState extends State<_ContactPresenceStatus> {
 }
 
 class ContactsScreen extends StatefulWidget {
+  final bool isVisible;
   final ChatController controller;
   final ContactsController contactsController;
   final SettingsController settingsController;
@@ -106,10 +130,12 @@ class ContactsScreen extends StatefulWidget {
   final AvatarService avatarService;
   final PeerProfileReadApi peerProfile;
   final NotificationMutePreferences? notificationMutes;
+  final UiPerformanceTelemetry? performanceTelemetry;
   final Future<String> Function() createInviteUrl;
 
   const ContactsScreen({
     super.key,
+    this.isVisible = true,
     required this.controller,
     required this.contactsController,
     required this.settingsController,
@@ -117,6 +143,7 @@ class ContactsScreen extends StatefulWidget {
     required this.avatarService,
     required this.peerProfile,
     this.notificationMutes,
+    this.performanceTelemetry,
     required this.createInviteUrl,
   });
 
@@ -126,8 +153,6 @@ class ContactsScreen extends StatefulWidget {
 
 class _ContactsScreenState extends State<ContactsScreen> {
   late final ContactsController controller;
-  StreamSubscription<String>? _avatarSubscription;
-  StreamSubscription<List<String>>? _discoverySubscription;
 
   @override
   void initState() {
@@ -136,24 +161,21 @@ class _ContactsScreenState extends State<ContactsScreen> {
     controller = widget.contactsController;
     controller.loadIntoMemory();
     controller.addListener(_handleContactsChanged);
-    _discoverySubscription = widget.controller.discoveredPeersStream.listen((
-      peers,
-    ) {
-      unawaited(_applyDiscoveredPeers(peers));
-    });
-    _avatarSubscription = widget.avatarService.updatesStream.listen((_) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {});
-    });
   }
 
   void _handleContactsChanged() {
-    if (!mounted) {
+    if (!mounted || !widget.isVisible) {
       return;
     }
     setState(() {});
+  }
+
+  @override
+  void didUpdateWidget(covariant ContactsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isVisible && widget.isVisible && mounted) {
+      setState(() {});
+    }
   }
 
   void addContactDialog() {
@@ -289,73 +311,95 @@ class _ContactsScreenState extends State<ContactsScreen> {
             SliverPadding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
               sliver: SliverList(
-                delegate: SliverChildBuilderDelegate((context, index) {
-                  final contact = controller.contacts[index];
-                  final isBlocked = widget.controller.isPeerBlocked(
-                    contact.peerId,
-                  );
+                delegate: SliverChildBuilderDelegate(
+                  (context, index) {
+                    final contact = controller.contacts[index];
+                    final isBlocked = widget.controller.isPeerBlocked(
+                      contact.peerId,
+                    );
 
-                  return Padding(
-                    padding: EdgeInsets.only(
-                      bottom: index == controller.contacts.length - 1
-                          ? 0
-                          : CompactCardTileStyles.tileSeparatorHeight,
-                    ),
-                    child: ContactTile(
-                      key: ValueKey('contact-${contact.peerId}'),
-                      contact: contact,
-                      avatar: PeerAvatar(
-                        peerId: contact.peerId,
-                        displayName: contact.name.trim().isNotEmpty
-                            ? contact.name.trim()
-                            : contact.shortId(),
-                        avatarService: widget.avatarService,
-                        size: CompactCardTileStyles.avatarSize,
+                    return Padding(
+                      key: ValueKey<String>('contact-${contact.peerId}'),
+                      padding: EdgeInsets.only(
+                        bottom: index == controller.contacts.length - 1
+                            ? 0
+                            : CompactCardTileStyles.tileSeparatorHeight,
                       ),
-                      status: _ContactPresenceStatus(
+                      child: PeerDisplayNameBuilder(
                         peerId: contact.peerId,
-                        presenceService: widget.presenceService,
-                        fallbackLastSeenAt: _contactFallbackLastSeenAt(
-                          contact.peerId,
+                        profile: widget.peerProfile,
+                        isActive: widget.isVisible,
+                        builder: (context, displayName) => ContactTile(
+                          contact: contact,
+                          displayName: displayName,
+                          avatar: PeerAvatar(
+                            peerId: contact.peerId,
+                            displayName: displayName,
+                            avatarService: widget.avatarService,
+                            size: CompactCardTileStyles.avatarSize,
+                            isActive: widget.isVisible,
+                          ),
+                          status: _ContactPresenceStatus(
+                            peerId: contact.peerId,
+                            presenceService: widget.presenceService,
+                            fallbackLastSeenAt: _contactFallbackLastSeenAt(
+                              contact.peerId,
+                            ),
+                            isVisible: widget.isVisible,
+                          ),
+                          trailing: isBlocked
+                              ? Tooltip(
+                                  message: strings.blockedUsers,
+                                  child: Icon(
+                                    Icons.block_rounded,
+                                    color: Theme.of(context).colorScheme.error,
+                                    size: 20,
+                                  ),
+                                )
+                              : null,
+                          onLongPress: () {
+                            unawaited(_showContactMenu(contact));
+                          },
+                          onTap: () {
+                            final chat = widget.controller.openChat(
+                              contact.peerId,
+                              contact.name,
+                            );
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => ChatScreen(
+                                  chat: chat,
+                                  controller: widget.controller,
+                                  presenceService: widget.presenceService,
+                                  avatarService: widget.avatarService,
+                                  peerProfile: widget.peerProfile,
+                                  notificationMutes: widget.notificationMutes,
+                                  performanceTelemetry:
+                                      widget.performanceTelemetry,
+                                ),
+                              ),
+                            ).then((_) => setState(() {}));
+                          },
+                          onDeleteRequested: () =>
+                              _confirmAndRemoveContact(contact),
                         ),
                       ),
-                      trailing: isBlocked
-                          ? Tooltip(
-                              message: strings.blockedUsers,
-                              child: Icon(
-                                Icons.block_rounded,
-                                color: Theme.of(context).colorScheme.error,
-                                size: 20,
-                              ),
-                            )
-                          : null,
-                      onLongPress: () {
-                        unawaited(_showContactMenu(contact));
-                      },
-                      onTap: () {
-                        final chat = widget.controller.openChat(
-                          contact.peerId,
-                          contact.name,
-                        );
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (_) => ChatScreen(
-                              chat: chat,
-                              controller: widget.controller,
-                              presenceService: widget.presenceService,
-                              avatarService: widget.avatarService,
-                              peerProfile: widget.peerProfile,
-                              notificationMutes: widget.notificationMutes,
-                            ),
-                          ),
-                        ).then((_) => setState(() {}));
-                      },
-                      onDeleteRequested: () =>
-                          _confirmAndRemoveContact(contact),
-                    ),
-                  );
-                }, childCount: controller.contacts.length),
+                    );
+                  },
+                  childCount: controller.contacts.length,
+                  findChildIndexCallback: (key) {
+                    if (key is! ValueKey<String> ||
+                        !key.value.startsWith('contact-')) {
+                      return null;
+                    }
+                    final peerId = key.value.substring('contact-'.length);
+                    final index = controller.contacts.indexWhere(
+                      (contact) => contact.peerId == peerId,
+                    );
+                    return index < 0 ? null : index;
+                  },
+                ),
               ),
             ),
         ],
@@ -366,8 +410,6 @@ class _ContactsScreenState extends State<ContactsScreen> {
   @override
   void dispose() {
     controller.removeListener(_handleContactsChanged);
-    _avatarSubscription?.cancel();
-    _discoverySubscription?.cancel();
     super.dispose();
   }
 
@@ -683,7 +725,15 @@ class _ContactsScreenState extends State<ContactsScreen> {
       }
       setState(() {});
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(context.strings.contactAdded(displayName))),
+        SnackBar(
+          content: Text(
+            context.strings.contactAdded(
+              widget.peerProfile
+                  .readForPeer(invite.peerId)
+                  .preferredDisplayName,
+            ),
+          ),
+        ),
       );
       return true;
     } catch (_) {
@@ -726,18 +776,6 @@ class _ContactsScreenState extends State<ContactsScreen> {
     }
   }
 
-  Future<void> _applyDiscoveredPeers(List<String> peers) async {
-    var changed = false;
-    for (final peerId in peers) {
-      if (await controller.addDiscoveredPeer(peerId)) {
-        changed = true;
-      }
-    }
-    if (changed && mounted) {
-      setState(() {});
-    }
-  }
-
   Future<void> _removeContact(String peerId) async {
     await controller.removeContact(peerId);
     if (!mounted) {
@@ -754,7 +792,13 @@ class _ContactsScreenState extends State<ContactsScreen> {
         final strings = dialogContext.strings;
         return AlertDialog(
           title: Text(strings.deleteContactTitle),
-          content: Text(strings.deleteContactContent(contact.name)),
+          content: Text(
+            strings.deleteContactContent(
+              widget.peerProfile
+                  .readForPeer(contact.peerId)
+                  .preferredDisplayName,
+            ),
+          ),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(false),

@@ -7,6 +7,7 @@
 import 'dart:async';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import '../runtime/structured_diagnostic.dart';
 
 import '../signaling/signaling_service.dart';
 import '../transport/transport_mode.dart';
@@ -26,6 +27,7 @@ class CallPeerBindingHelper {
   const CallPeerBindingHelper();
 
   AudioCallPeer createPeer({
+    DiagnosticContext? diagnosticContext,
     required String localPeerId,
     required SignalingService signaling,
     required TurnAllocator? turnAllocator,
@@ -58,6 +60,7 @@ class CallPeerBindingHelper {
   }) {
     late final AudioCallPeer peer;
     peer = AudioCallPeer(
+      diagnosticContext: diagnosticContext,
       localPeerId: localPeerId,
       signaling: signaling,
       turnAllocator: turnAllocator,

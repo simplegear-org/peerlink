@@ -1,0 +1,21 @@
+// Stage 1 opt-in; never included by ordinary configurations. A signed build
+// requires independently verified profiles; no Portal/provisioning updates.
+// Pair with --dart-define=PEERLINK_PRODUCTION_SHARED_STORAGE=true for Runner.
+// NSE Relay catch-up and synthetic fixture flags MUST remain absent.
+#include "ProductionStorageRuntime.xcconfig"
+// Reuse the installed Runner default group. Granting NSE this SAME group
+// preserves all existing protected aliases, including trust pins without a DB
+// index; no readAll or incomplete key-copy manifest is required.
+PEERLINK_PRODUCTION_PROFILE_Runner = AdHoc
+// Existing profile name; its production capabilities must pass the audit.
+// The name does not enable any synthetic fixture code/namespace.
+PEERLINK_PRODUCTION_PROFILE_PeerLinkNotificationService = PeerLink Shared Fixture NSE AdHoc
+PROVISIONING_PROFILE_SPECIFIER = $(PEERLINK_PRODUCTION_PROFILE_$(TARGET_NAME))
+CODE_SIGN_IDENTITY = Apple Distribution
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) PEERLINK_PRODUCTION_SHARED_STORAGE
+NSE_SHARED_STORAGE_FIXTURE =
+// Explicit diagnostic configurations retain their own entrypoint and policy.
+NSE_PRODUCTION_CATCHUP =
+PEERLINK_RELEASE_RUNTIME =
+PEERLINK_RELEASE_SHARED_CONDITION =
+PEERLINK_CATCHUP_CONDITIONS_PeerLinkNotificationService =

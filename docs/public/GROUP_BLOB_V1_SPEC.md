@@ -1,7 +1,12 @@
 # Group Blob Messaging v1 (Spec)
 
-Last updated: 2026-08-11
-Status: partial implementation. Current runtime already uses `/relay/group/store` plus the blob upload path. Server-side membership checks are active on group delivery (`/relay/group/store`) and membership sync, while blob upload endpoints are storage-only signed writes. Group-key rotation is active.
+Last reviewed: 2026-11-14
+Status: target specification for a future sequence-log API. `/relay/group/event`,
+`/relay/group/events` and per-group `seq` cursors are not current runtime APIs.
+Current delivery uses `/relay/group/store` plus encrypted blob uploads.
+Server-side membership checks apply to group delivery and membership sync;
+blob upload endpoints are storage-only signed writes. Group-key rotation is active.
+See [the implemented relay contract](RELAY_PROTOCOL.md) for current APIs.
 
 ## 1. Goal
 
@@ -24,7 +29,7 @@ In scope:
 Out of scope:
 
 - Full topic-sharding/multi-region architecture.
-- Long-term key history beyond active + previous key.
+- Relay-side key management (local clients retain canonical SQLCipher key history).
 
 ---
 
@@ -190,7 +195,9 @@ Purpose:
 2. `POST /relay/blob/upload`.
 3. `POST /relay/group/event` with `kind=media`, `blobId`, metadata.
 4. Mark local message as sent after `group/event` success.
-5. Current dual-stack runtime: if the blob is already uploaded but legacy `/relay/group/store` is rejected because server-side membership is stale, the client may send the encrypted blob reference to members through direct reliable fallback and discard the pending group payload after full success.
+5. In the current runtime, the encrypted blob reference uses `/relay/group/store`.
+   Visible push requires group-store confirmation. A quorum membership denial
+   terminates the outgoing transfer and discards its pending group payload.
 
 ### 5.3 Receive
 
@@ -204,14 +211,16 @@ Purpose:
 - `blobId` and `eventId` are client-generated and idempotent.
 - Exponential backoff: `1,2,4,8,16,30s`.
 - On reconnect: resume by `afterSeq`.
-- `group-members-update owner mismatch` is treated as a terminal pending membership update error and removed from the retry queue.
+- A terminal relay authorization rejection for `group-members-update` (for example, owner mismatch, invalid delegation, or membership-delta mismatch) is removed from the retry queue. The error is returned to the initiating group workflow, which rolls back its optimistic local member set and does not distribute a new key or group content to that rejected set.
 
 ---
 
 ## 6. E2E Group Key v1
 
 - Cipher: `AES-GCM-256`.
-- One active key per group + one previous key.
+- Current runtime retains immutable SQLCipher key history. PLG2 writes remain
+  compatible; PLG3 exact-epoch reads and opt-in writes are defined in
+  [RELAY_PROTOCOL.md](RELAY_PROTOCOL.md). Production PLG3 writes are not enabled.
 - Rotate key when membership changes.
 - Key update travels as `group_key_update` event.
 - Key payload is encrypted per-recipient by recipient public key.
@@ -246,8 +255,16 @@ Rules:
 
 ## 8. Blob GC Policy v1
 
-- Default blob TTL: `30 days`.
-- GC interval: `10-30 min`.
+- AS-IS: the client uploads direct/group blobs with `ttlSeconds=86400`
+  (24 hours); Relay measures expiry from insertion, and checks GC every minute.
+  Message envelopes default to 24 hours (`RELAY_TTL_SECONDS`), or are removed
+  earlier after ACK. ACK does not delete the corresponding blob.
+- AS-IS client restore: local recovery precedes every download. Missing media
+  received at least 24 hours ago are marked expired without blob requests or
+  retries. Persisted local receipt time is used for new incoming media; legacy
+  messages fall back to their message timestamp. Saved local files have no TTL.
+- NEXT: proposed blob TTL `30 days` and GC interval `10-30 min` are not deployed
+  implementation defaults.
 - Keep safety window (do not delete very fresh blobs even if clocks drift).
 - If blob expired but event exists, mark event as expired in client UI.
 
@@ -255,7 +272,7 @@ Rules:
 
 ## 9. Implementation Checklist
 
-### 9.1 Client (`/Users/Vladimir/peerlink`)
+### 9.1 Client
 
 - [ ] Add `group/event` APIs in relay client layer.
 - [ ] Replace `group/store` text send path with `blob + event`.
@@ -266,7 +283,7 @@ Rules:
 - [done] Group key rotation on membership changes (current runtime path, non-event API).
 - [ ] Show expired blob placeholder in chat UI.
 
-### 9.2 Server (`/Users/Vladimir/peerlink_servers`)
+### 9.2 Server
 
 - [ ] Add `POST /relay/group/event`.
 - [ ] Add `GET /relay/group/events`.

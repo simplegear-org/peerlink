@@ -6,7 +6,10 @@
 
 import 'dart:io';
 
+import '../runtime/app_file_logger.dart';
+import '../messaging/inbound_execution.dart';
 import '../runtime/server_availability.dart';
+import '../runtime/structured_diagnostic.dart';
 import 'relay_server_status.dart';
 
 class RelayHttpServerPool {
@@ -21,10 +24,16 @@ class RelayHttpServerPool {
   final List<Uri> _servers = <Uri>[];
   final Map<String, RelayServerStatus> _statuses =
       <String, RelayServerStatus>{};
-  final Map<String, DateTime> _operationUnavailableUntil = <String, DateTime>{};
+  final Map<String, DateTime> _operationFailedAt = <String, DateTime>{};
 
   ServerAvailability? Function(String endpoint)? _availabilityLookup;
   Future<void> Function(List<String> endpoints)? _refreshAvailability;
+  void Function(
+    String endpoint,
+    ServerAvailability availability,
+    String source,
+  )?
+  _availabilityReporter;
   int _cursorIndex = 0;
 
   RelayHttpServerPool({
@@ -67,6 +76,19 @@ class RelayHttpServerPool {
 
   int get totalServers => _servers.length;
 
+  /// Configuration-local ordinal only; never a hash of the address.
+  int? diagnosticSlot(Uri server) {
+    // Requests carry an absolute API path; configuration may have an empty
+    // path or trailing slash. The existing APIs resolve paths at this origin.
+    final index = _servers.indexWhere(
+      (candidate) =>
+          candidate.scheme == server.scheme &&
+          candidate.host == server.host &&
+          candidate.port == server.port,
+    );
+    return index < 0 ? null : index + 1;
+  }
+
   void setAvailabilityLookup(
     ServerAvailability? Function(String endpoint)? availabilityLookup,
   ) {
@@ -77,6 +99,17 @@ class RelayHttpServerPool {
     Future<void> Function(List<String> endpoints)? refreshAvailability,
   ) {
     _refreshAvailability = refreshAvailability;
+  }
+
+  void setAvailabilityReporter(
+    void Function(
+      String endpoint,
+      ServerAvailability availability,
+      String source,
+    )?
+    availabilityReporter,
+  ) {
+    _availabilityReporter = availabilityReporter;
   }
 
   void configureServers(List<String> servers) {
@@ -98,9 +131,7 @@ class RelayHttpServerPool {
       ..addAll(normalizedServers);
     final activeKeys = _servers.map((server) => server.toString()).toSet();
     _statuses.removeWhere((key, _) => !activeKeys.contains(key));
-    _operationUnavailableUntil.removeWhere(
-      (key, _) => !activeKeys.contains(key),
-    );
+    _operationFailedAt.removeWhere((key, _) => !activeKeys.contains(key));
     for (final server in _servers) {
       final key = server.toString();
       _statuses.putIfAbsent(
@@ -131,6 +162,26 @@ class RelayHttpServerPool {
 
   Future<List<Uri>> fetchTargets() => liveServers(limit: fetchPoolSize);
 
+  /// Request-scoped health probes reuse candidate selection and shared health,
+  /// without starting the foreground availability-refresh workflow.
+  Future<List<Uri>> boundedFetchTargets({
+    required void Function() checkAdmission,
+    required Future<bool> Function(Uri server) probe,
+  }) async {
+    final candidates = candidateServers(limit: fetchPoolSize);
+    // Only the bounded path probes concurrently. Each request keeps its local
+    // timeout and shares the caller's absolute deadline and byte budget.
+    final live = await Future.wait([
+      for (final server in candidates)
+        _checkHealth(server, probe, checkAdmission),
+    ]);
+    checkAdmission();
+    return [
+      for (var index = 0; index < candidates.length; index++)
+        if (live[index]) candidates[index],
+    ];
+  }
+
   List<Uri> resolveServers(Iterable<String> servers) {
     final result = <String, Uri>{};
     for (final raw in servers) {
@@ -144,6 +195,13 @@ class RelayHttpServerPool {
   }
 
   Future<List<Uri>> liveServers({required int limit}) async {
+    final execution = InboundExecution.current;
+    if (execution != null && execution.boundedHttp) {
+      return (await boundedFetchTargets(
+        checkAdmission: () => execution.check(network: true),
+        probe: probeServerHealth,
+      )).take(limit).toList();
+    }
     final candidates = candidateServers(limit: limit);
     if (candidates.isEmpty) {
       return const <Uri>[];
@@ -152,8 +210,22 @@ class RelayHttpServerPool {
       return liveServersLegacy(candidates, limit: limit);
     }
     await refreshSharedHealthIfStale(candidates);
-    return candidates
+    final live = candidates
         .where((server) => effectiveHealthy(server) == true)
+        .take(limit)
+        .toList(growable: false);
+    if (live.isNotEmpty) {
+      return live;
+    }
+    // A foreground operation must not wait for the health poller's exponential
+    // retry backoff when every configured relay is marked unavailable. This is
+    // the path that lets messaging recover after a short relay restart without
+    // requiring an application restart.
+    await refreshSharedHealth(candidates);
+    return candidates
+        .where(
+          (server) => effectiveHealthy(server, recoverEmptyPool: true) == true,
+        )
         .take(limit)
         .toList(growable: false);
   }
@@ -169,19 +241,29 @@ class RelayHttpServerPool {
 
   void markHealthy(Uri server) {
     final key = server.toString();
-    _operationUnavailableUntil.remove(key);
+    _operationFailedAt.remove(key);
     _statuses[key] = RelayServerStatus(
       url: key,
       healthy: true,
       lastSuccessAt: DateTime.now(),
     );
+    _availabilityReporter?.call(
+      key,
+      ServerAvailability.available(checkedAt: DateTime.now()),
+      'relay_operation',
+    );
   }
 
   void markUnhealthy(Uri server, String error) {
     final key = server.toString();
-    _operationUnavailableUntil[key] = DateTime.now().add(
-      _operationFailureCooldown,
-    );
+    // With one configured relay, a long operation cooldown turns one transient
+    // timeout into a complete messaging outage. Keep its failed status, but
+    // let the next operation perform the bounded health probe instead.
+    if (_servers.length > 1) {
+      _operationFailedAt[key] = DateTime.now();
+    } else {
+      _operationFailedAt.remove(key);
+    }
     final previous = _statuses[key];
     _statuses[key] = RelayServerStatus(
       url: key,
@@ -189,28 +271,51 @@ class RelayHttpServerPool {
       lastError: error,
       lastSuccessAt: previous?.lastSuccessAt,
     );
+    _availabilityReporter?.call(
+      key,
+      ServerAvailability.unavailable(error: error, checkedAt: DateTime.now()),
+      'relay_operation',
+    );
   }
 
   ServerAvailability? sharedAvailabilityFor(Uri server) {
     return _availabilityLookup?.call(server.toString());
   }
 
-  bool? effectiveHealthy(Uri server) {
+  bool? effectiveHealthy(Uri server, {bool recoverEmptyPool = false}) {
     final key = server.toString();
-    final unavailableUntil = _operationUnavailableUntil[key];
-    if (unavailableUntil != null) {
-      if (DateTime.now().isBefore(unavailableUntil)) {
+    final shared = sharedAvailabilityFor(server);
+    final failedAt = _operationFailedAt[key];
+    if (failedAt != null) {
+      final recovered =
+          recoverEmptyPool &&
+          shared?.isAvailable == true &&
+          shared?.checkedAt?.isAfter(failedAt) == true;
+      if (!recovered &&
+          DateTime.now().difference(failedAt) < _operationFailureCooldown) {
         return false;
       }
-      _operationUnavailableUntil.remove(key);
+      _operationFailedAt.remove(key);
+      if (recovered) {
+        AppFileLogger.context.event(
+          DiagnosticEventCode.relayAttempt,
+          DiagnosticComponent.relay,
+          DiagnosticStage.recovery,
+          DiagnosticResult.success,
+          checkpoint: DiagnosticCheckpoint.relayCooldownCleared,
+          endpointSlot: diagnosticSlot(server),
+        );
+      }
     }
     if (_availabilityLookup == null) {
       return _statuses[key]?.healthy ?? true;
     }
-    return sharedAvailabilityFor(server)?.isAvailable;
+    return shared?.isAvailable;
   }
 
   Future<void> refreshSharedHealthIfStale(List<Uri> candidates) async {
+    if (InboundExecution.current?.boundedHttp == true) return;
+    InboundExecution.current?.check(network: true);
     final refresh = _refreshAvailability;
     if (refresh == null || candidates.isEmpty) {
       return;
@@ -230,9 +335,17 @@ class RelayHttpServerPool {
     if (!stale) {
       return;
     }
+    await refreshSharedHealth(selected);
+  }
+
+  Future<void> refreshSharedHealth(List<Uri> candidates) async {
+    final refresh = _refreshAvailability;
+    if (refresh == null || candidates.isEmpty) {
+      return;
+    }
     try {
       await refresh(
-        selected.map((server) => server.toString()).toList(growable: false),
+        candidates.map((server) => server.toString()).toList(growable: false),
       );
     } catch (error) {
       log('relay shortlist refresh failed error=$error');
@@ -310,6 +423,8 @@ class RelayHttpServerPool {
   Future<List<Uri>> liveServersLegacy(
     List<Uri> candidates, {
     required int limit,
+    void Function()? checkAdmission,
+    Future<bool> Function(Uri server)? probe,
   }) async {
     final selected = <Uri>[];
     final deferred = <Uri>[];
@@ -325,17 +440,44 @@ class RelayHttpServerPool {
       }
     }
 
-    for (final server in deferred) {
-      final live = await probeServerHealth(server);
-      if (live) {
-        selected.add(server);
-        if (selected.length >= limit) {
-          return selected;
-        }
+    final check = probe ?? probeServerHealth;
+    final live = await Future.wait([
+      for (final server in deferred)
+        _checkHealth(server, check, checkAdmission),
+    ]);
+    return [
+      ...selected,
+      for (var index = 0; index < deferred.length; index++)
+        if (live[index]) deferred[index],
+    ].take(limit).toList();
+  }
+
+  Future<bool> _checkHealth(
+    Uri server,
+    Future<bool> Function(Uri server) probe,
+    void Function()? checkAdmission,
+  ) async {
+    checkAdmission?.call();
+    var healthy = effectiveHealthy(server) == true;
+    if (!healthy) {
+      try {
+        healthy = await probe(server);
+      } on InboundStopped {
+        rethrow;
+      } catch (error) {
+        AppFileLogger.context.event(
+          DiagnosticEventCode.relayAttempt,
+          DiagnosticComponent.relay,
+          DiagnosticStage.transport,
+          DiagnosticResult.failed,
+          checkpoint: DiagnosticCheckpoint.relayHealthProbe,
+          reason: classifyDiagnosticError(error),
+          endpointSlot: diagnosticSlot(server),
+        );
       }
     }
-
-    return selected;
+    checkAdmission?.call();
+    return healthy;
   }
 
   static Uri? normalizeBase(String raw, {required bool httpsOnly}) {

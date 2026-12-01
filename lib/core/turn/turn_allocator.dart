@@ -12,6 +12,7 @@ import 'turn_node.dart';
 import 'turn_credentials.dart';
 import '../runtime/server_availability.dart';
 import '../runtime/app_file_logger.dart';
+import '../runtime/structured_diagnostic.dart';
 
 class TurnAllocator {
   static const Duration _sharedHealthFreshness = Duration(seconds: 20);
@@ -19,6 +20,7 @@ class TurnAllocator {
   final List<TurnNode> _nodes = [];
   ServerAvailability? Function(String url)? _availabilityLookup;
   Future<void> Function(List<String> urls)? _availabilityRefresh;
+  List<String> Function()? _routingCandidates;
 
   TurnNode? _active;
   Timer? _healthTimer;
@@ -52,6 +54,11 @@ class TurnAllocator {
     Future<void> Function(List<String> urls)? availabilityRefresh,
   ) {
     _availabilityRefresh = availabilityRefresh;
+  }
+
+  void setRoutingCandidates(List<String> Function()? candidates) {
+    _routingCandidates = candidates;
+    _recalculateActive();
   }
 
   Future<void> initialize() async {
@@ -156,6 +163,14 @@ class TurnAllocator {
     }
 
     if (_active == null || _effectiveHealthy(_active!) != true) {
+      AppFileLogger.context.event(
+        DiagnosticEventCode.turnSelection,
+        DiagnosticComponent.calls,
+        DiagnosticStage.ice,
+        DiagnosticResult.deferred,
+        reason: DiagnosticReason.turnUnavailable,
+        retryable: true,
+      );
       _log('allocate active=null-or-unhealthy');
       return null;
     }
@@ -169,15 +184,30 @@ class TurnAllocator {
       _recalculateActive();
     }
     if (_nodes.isEmpty) {
+      AppFileLogger.context.event(
+        DiagnosticEventCode.turnSelection,
+        DiagnosticComponent.calls,
+        DiagnosticStage.ice,
+        DiagnosticResult.failed,
+        reason: DiagnosticReason.turnUnavailable,
+        candidates: 0,
+      );
       _log('allocateAll empty');
       return const <TurnCredentials>[];
     }
 
-    final ordered = List<TurnNode>.from(_nodes)..sort(_compareNodes);
+    final ordered = _orderedNodes();
     final healthy = ordered
         .where((node) => _effectiveHealthy(node) == true)
         .toList(growable: false);
     final source = healthy.isNotEmpty ? healthy : ordered;
+    AppFileLogger.context.event(
+      DiagnosticEventCode.turnSelection,
+      DiagnosticComponent.calls,
+      DiagnosticStage.ice,
+      DiagnosticResult.success,
+      candidates: source.length,
+    );
     _log(
       'allocateAll count=${source.length} urls=${source.map((n) => n.credentials.url).join(',')}',
     );
@@ -255,7 +285,7 @@ class TurnAllocator {
     if (_nodes.isEmpty) {
       return const <TurnServerConfig>[];
     }
-    final ordered = List<TurnNode>.from(_nodes)..sort(_compareNodes);
+    final ordered = _orderedNodes();
     final healthy = ordered
         .where((node) => _effectiveHealthy(node) == true)
         .toList(growable: false);
@@ -276,7 +306,7 @@ class TurnAllocator {
     if (_nodes.isEmpty) {
       return const <TurnServerConfig>[];
     }
-    final ordered = List<TurnNode>.from(_nodes)..sort(_compareNodes);
+    final ordered = _orderedNodes();
     final healthy = ordered
         .where((node) => _effectiveHealthy(node) == true)
         .toList(growable: false);
@@ -302,14 +332,13 @@ class TurnAllocator {
       return;
     }
 
-    _nodes.sort(_compareNodes);
-
-    final healthy = _nodes.where((n) => _effectiveHealthy(n) == true).toList();
+    final ordered = _orderedNodes();
+    final healthy = ordered.where((n) => _effectiveHealthy(n) == true).toList();
 
     if (healthy.isNotEmpty) {
       _active = healthy.first;
     } else {
-      _active = _nodes.first;
+      _active = ordered.first;
     }
   }
 
@@ -344,7 +373,20 @@ class TurnAllocator {
       return node.isHealthy;
     }
     final shared = lookup(node.credentials.url);
-    return shared?.isAvailable ?? node.isHealthy;
+    return shared?.isAvailable ?? true;
+  }
+
+  List<TurnNode> _orderedNodes() {
+    final routed = _routingCandidates?.call() ?? const <String>[];
+    if (routed.isNotEmpty) {
+      final byUrl = {for (final node in _nodes) node.credentials.url: node};
+      final selected = routed
+          .map((url) => byUrl[url])
+          .whereType<TurnNode>()
+          .toList(growable: false);
+      if (selected.isNotEmpty) return selected;
+    }
+    return List<TurnNode>.from(_nodes)..sort(_compareNodes);
   }
 
   int _compareNodes(TurnNode a, TurnNode b) {
@@ -369,6 +411,6 @@ class TurnAllocator {
     if (available == false) {
       return 2;
     }
-    return node.isHealthy ? 0 : 1;
+    return available == null ? 1 : 2;
   }
 }

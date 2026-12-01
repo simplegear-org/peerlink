@@ -1,0 +1,31 @@
+group 'org.simplegear.peerlink_message_notifications'
+version '1.0-SNAPSHOT'
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:9.0.1'
+    }
+}
+
+apply plugin: 'com.android.library'
+
+dependencies {
+    implementation project(':peerlink_storage_protection')
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.16.1'
+}
+
+android {
+    namespace 'org.simplegear.peerlink_message_notifications'
+    compileSdk 36
+    testOptions { unitTests.includeAndroidResources = true }
+
+    defaultConfig {
+        minSdk 23
+        consumerProguardFiles 'consumer-rules.pro'
+    }
+}

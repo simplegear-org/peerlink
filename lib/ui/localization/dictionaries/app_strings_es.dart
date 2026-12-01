@@ -5,6 +5,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const appStringsEs = <String, String>{
+  'storageMigrationTitle': 'Preparando el almacenamiento seguro',
+  'storageMigrationDescription':
+      'Trasladando mensajes y archivos al almacenamiento seguro. Los chats se abrirán tras la verificación y la limpieza de los datos antiguos.',
+  'storageMigrationKeepOpen':
+      'Mantén la aplicación abierta hasta que termine. Si se interrumpe, el traslado continuará de forma segura en el próximo inicio.',
+  'storageMigrationFailure':
+      'No se pudo completar la preparación. Libera espacio si es necesario y vuelve a intentarlo. El trabajo confirmado se conserva.',
+  'storageMigrationStage_analysis': 'Análisis',
+  'storageMigrationStage_transfer': 'Traslado',
+  'storageMigrationStage_validation': 'Verificación',
+  'storageMigrationStage_cleanup': 'Limpieza',
+  'storageMigrationStage_complete': 'Completado',
+  'storageMigrationItems': 'Grupo actual: {done} de {total} objetos',
+  'storageMigrationFiles':
+      'Archivos multimedia: {done} de {total}, quedan {remaining}',
+  'storageMigrationBytes': 'Confirmado: {done} de {total} bytes',
   'contacts': 'Contactos',
   'chats': 'Chats',
   'calls': 'Llamadas',
@@ -21,16 +37,25 @@ const appStringsEs = <String, String>{
   'approve': 'Aprobar',
   'reject': 'Rechazar',
   'name': 'Nombre',
+  'username': 'Nombre de usuario',
   'peerlinkName': 'Nombre en PeerLink',
   'peerlinkNameHint': 'Tus contactos verán este nombre.',
   'profileAbout': 'Acerca de mí',
   'profileAboutHint': 'Cuéntales algo sobre ti.',
   'peerProfile': 'Perfil',
   'groupInfo': 'Información del grupo',
+  'groupKeyDelivery': 'Entrega de clave',
+  'groupKeyRotate': 'Actualizar clave del grupo',
+  'groupKeyRotateConfirm':
+      '¿Crear una nueva versión de la clave y enviarla a los miembros? Se conserva el historial.',
+  'groupKeyRotateFailed':
+      'No se pudo actualizar la clave. Comprueba la versión actual.',
   'groupOwner': 'Propietario',
   'groupAdmin': 'Administrador',
   'aboutUser': 'Acerca del usuario',
   'messageNotifications': 'Notificaciones de mensajes',
+  'notificationTextPreview':
+      'Mostrar el texto de los mensajes en las notificaciones',
   'callNotifications': 'Notificaciones de llamadas',
   'notificationsOn': 'Activadas',
   'notificationsMuted': 'Silenciadas',
@@ -360,7 +385,7 @@ const appStringsEs = <String, String>{
   'cropAvatar': 'Recortar avatar',
   'imageLoadError': 'No se pudo cargar la imagen',
   'avatarCropInstruction':
-      'Mueve y escala la imagen. El área dentro del círculo será el avatar.',
+      'Mueve y escala la imagen. El área dentro del marco será el avatar.',
   'apply': 'Aplicar',
   'frontCameraOpenError': 'No se pudo abrir la cámara frontal: {error}',
   'captureError': 'No se pudo tomar la foto: {error}',
@@ -438,6 +463,7 @@ const appStringsEs = <String, String>{
   'retryDownload': 'Reintentando descarga',
   'downloadError': 'Error de descarga',
   'downloadInProgress': 'Descargando',
+  'tapToDownload': 'Toca para descargar',
   'decryptingMedia': 'Descifrando',
   'savingMedia': 'Guardando',
   'decryptError': 'Error de descifrado',
@@ -450,8 +476,11 @@ const appStringsEs = <String, String>{
   'file': 'Archivo',
   'message': 'Mensaje',
   'groupMembers': 'Miembros: {count}',
+  'groupMembershipActive': 'Eres miembro del grupo',
+  'groupMembershipInactive': 'No eres miembro del grupo',
   'addParticipants': 'Añadir participantes',
   'removeParticipants': 'Eliminar participantes',
+  'administrators': 'Administradores',
   'renameChat': 'Cambiar nombre del chat',
   'addAvatar': 'Añadir avatar',
   'deleteDialog': 'Eliminar diálogo',
@@ -533,6 +562,8 @@ const appStringsEs = <String, String>{
   'loadedOlderMessages': 'Cargados {count} mensajes anteriores',
   'firstMessages': 'Estos son los primeros mensajes',
   'mediaStillLoading': 'El archivo multimedia aún se está cargando.',
+  'relayFileExpired':
+      'El plazo de descarga del archivo ha expirado (24 horas).',
   'mediaUnavailable':
       'El archivo multimedia no está disponible en este dispositivo.',
   'fileUnavailableOpen': 'El archivo no está disponible para abrir.',

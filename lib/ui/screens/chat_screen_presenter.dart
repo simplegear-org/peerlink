@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import '../localization/app_strings.dart';
+import 'package:peerlink/features/profile/application/peer_profile_read_model.dart';
 import 'package:peerlink/features/chat/domain/chat.dart';
 import 'package:peerlink/features/chat/domain/message.dart';
 import '../state/chat_controller.dart';
@@ -13,6 +14,7 @@ import '../state/presence_service.dart';
 import 'chat_screen_helpers.dart';
 
 class ChatScreenPresenter {
+  final PeerProfileReadApi peerProfile;
   final Chat Function() chat;
   final ChatController Function() controller;
   final PresenceService Function() presenceService;
@@ -22,6 +24,7 @@ class ChatScreenPresenter {
   final bool Function() isGroupChat;
 
   const ChatScreenPresenter({
+    required this.peerProfile,
     required this.chat,
     required this.controller,
     required this.presenceService,
@@ -51,11 +54,7 @@ class ChatScreenPresenter {
     if (senderPeerId == null || senderPeerId.trim().isEmpty) {
       return null;
     }
-    final contactName = controller().contactNameForPeer(senderPeerId);
-    if (contactName != null && contactName.trim().isNotEmpty) {
-      return contactName;
-    }
-    return shortPeerId(senderPeerId);
+    return peerProfile.readForPeer(senderPeerId).preferredDisplayName;
   }
 
   String? replySenderLabelFor(Message message) {
@@ -66,7 +65,7 @@ class ChatScreenPresenter {
       return senderLabelFor(message) ??
           shortPeerId(message.senderPeerId ?? message.peerId);
     }
-    return chat().name;
+    return peerProfile.readForPeer(chat().peerId).preferredDisplayName;
   }
 
   String? replySenderLabelForPreview(Message message) {
@@ -78,17 +77,7 @@ class ChatScreenPresenter {
     if (senderPeerId == controller().localPeerId) {
       return strings().you;
     }
-    final contactName = controller().contactNameForPeer(senderPeerId)?.trim();
-    if (contactName != null && contactName.isNotEmpty) {
-      return contactName;
-    }
-    if (!isGroupChat() && senderPeerId == chat().peerId) {
-      final chatName = chat().name.trim();
-      if (chatName.isNotEmpty) {
-        return chatName;
-      }
-    }
-    return shortPeerId(senderPeerId);
+    return peerProfile.readForPeer(senderPeerId).preferredDisplayName;
   }
 
   String replyPreviewFor(Message message) {

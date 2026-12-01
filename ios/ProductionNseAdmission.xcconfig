@@ -1,0 +1,5 @@
+// Stage 3 admission-only opt-in. No Relay, Chat writes, fixture or token export.
+#include "ProductionSharedStorage.xcconfig"
+NSE_PRODUCTION_ADMISSION = YES
+PEERLINK_ADMISSION_CONDITIONS_PeerLinkNotificationService = PEERLINK_NSE_PRODUCTION_ADMISSION
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) PEERLINK_PRODUCTION_SHARED_STORAGE $(PEERLINK_ADMISSION_CONDITIONS_$(TARGET_NAME))

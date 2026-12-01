@@ -61,7 +61,7 @@ class PushDeviceRegistrationService {
     _pushTokens = PushTokenService(storage: storage);
   }
 
-  SecureStorageBox get _settings => storage.getSettings();
+  ApplicationStateBox get _settings => storage.getSettings();
 
   Future<void> registerIfDue({required String reason, bool force = false}) {
     return syncNow(reason: reason, forceRegister: force, forcePolicy: true);

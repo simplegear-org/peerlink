@@ -4,6 +4,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+import AVFoundation
 import Cocoa
 import Carbon.HIToolbox
 import FlutterMacOS
@@ -118,16 +119,88 @@ final class MediaThumbnailChannel {
       binaryMessenger: controller.engine.binaryMessenger
     )
     methodChannel?.setMethodCallHandler { [weak self] call, result in
-      guard call.method == "generateImageThumbnail" else {
+      guard call.method == "generateImageThumbnail" ||
+            call.method == "generateVideoThumbnail" else {
         result(FlutterMethodNotImplemented)
         return
       }
       DispatchQueue.global(qos: .utility).async {
-        let generated = self?.generateImageThumbnail(arguments: call.arguments) ?? false
+        let generated = call.method == "generateVideoThumbnail"
+          ? (self?.generateVideoThumbnail(arguments: call.arguments) ?? false)
+          : (self?.generateImageThumbnail(arguments: call.arguments) ?? false)
         DispatchQueue.main.async {
           result(generated)
         }
       }
+    }
+  }
+
+  func generateVideoThumbnail(arguments: Any?) -> Bool {
+    guard let payload = arguments as? [String: Any],
+          let sourcePath = payload["sourcePath"] as? String,
+          let destinationPath = payload["destinationPath"] as? String else {
+      return false
+    }
+    let asset = AVURLAsset(url: URL(fileURLWithPath: sourcePath))
+    let duration = asset.duration.seconds
+    let generator = AVAssetImageGenerator(asset: asset)
+    generator.appliesPreferredTrackTransform = true
+    generator.maximumSize = CGSize(
+      width: (payload["maxWidth"] as? NSNumber)?.doubleValue ?? 640,
+      height: (payload["maxHeight"] as? NSNumber)?.doubleValue ?? 440
+    )
+    generator.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
+    generator.requestedTimeToleranceAfter = CMTime(seconds: 0.25, preferredTimescale: 600)
+    var fallback: CGImage?
+    // Include zero so even clips shorter than the first sample have a frame.
+    for seconds in [0.2, 0.7, 1.5, 3.0, 0.0] {
+      if duration.isFinite && duration > 0 && seconds >= duration { continue }
+      guard let image = try? generator.copyCGImage(
+        at: CMTime(seconds: seconds, preferredTimescale: 600),
+        actualTime: nil
+      ) else { continue }
+      fallback = image
+      if isVisibleFrame(image) { break }
+    }
+    guard let frame = fallback,
+          let data = NSBitmapImageRep(cgImage: frame).representation(
+            using: .jpeg, properties: [.compressionFactor: 0.76]
+          ) else {
+      return false
+    }
+    do {
+      let destination = URL(fileURLWithPath: destinationPath)
+      try FileManager.default.createDirectory(
+        at: destination.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+      )
+      try data.write(to: destination, options: .atomic)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private func isVisibleFrame(_ image: CGImage) -> Bool {
+    let size = 16
+    var pixels = [UInt8](repeating: 0, count: size * size * 4)
+    return pixels.withUnsafeMutableBytes { buffer -> Bool in
+      guard let context = CGContext(
+        data: buffer.baseAddress,
+        width: size, height: size, bitsPerComponent: 8,
+        bytesPerRow: size * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+      ) else { return false }
+      context.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
+      var bright = 0
+      let bytes = buffer.bindMemory(to: UInt8.self)
+      for index in stride(from: 0, to: size * size * 4, by: 4) {
+        if Int(bytes[index]) + Int(bytes[index + 1]) + Int(bytes[index + 2]) > 75 {
+          bright += 1
+        }
+      }
+      return bright > 8
     }
   }
 

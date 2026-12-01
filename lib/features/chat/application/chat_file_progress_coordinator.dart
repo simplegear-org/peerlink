@@ -82,6 +82,10 @@ class ChatFileProgressCoordinator {
       if (msg.id != messageId) {
         continue;
       }
+      if (!msg.incoming && msg.status != MessageStatus.sending) {
+        // A late upload callback cannot resurrect progress on a sent/failed row.
+        return;
+      }
       final relayTransferId = (msg.transferId ?? '').trim();
       final isIncomingRelayMedia =
           msg.incoming &&

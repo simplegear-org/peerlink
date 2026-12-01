@@ -6,6 +6,7 @@
 
 import '../calls/call_models.dart';
 import '../push/push_api_client.dart';
+import '../push/push_delivery_check_service.dart';
 import '../push/push_event_factory.dart';
 import '../push/push_event_service.dart';
 import '../push/push_runtime_metadata_builder.dart';
@@ -22,6 +23,7 @@ class MeshCallPushHelper {
     required this.pushEventFactory,
     required this.pushEventService,
     required this.pushRuntimeMetadataBuilder,
+    required this.deliveryCheck,
     required this.platformName,
     required this.callerDisplayName,
     required this.log,
@@ -35,6 +37,7 @@ class MeshCallPushHelper {
   final PushEventFactory pushEventFactory;
   final PushEventService pushEventService;
   final PushRuntimeMetadataBuilder pushRuntimeMetadataBuilder;
+  final PushDeliveryCheckService deliveryCheck;
   final String Function() platformName;
   final String? Function() callerDisplayName;
   final void Function(String message) log;
@@ -117,22 +120,47 @@ class MeshCallPushHelper {
       'messageTokenLength=${messageToken.length} hasVoip=${voipToken.isNotEmpty}',
     );
     final bearerToken = pushBearerToken();
+    final registrationFailures = <_PushRegistrationFailure>[];
     await Future.wait(
-      pushBaseUris.map(
-        (pushBaseUri) => pushApiClient.registerDevice(
-          baseUri: pushBaseUri,
-          identity: identity,
-          userId: identity.nodeId,
-          deviceId: identity.deviceId,
-          messageToken: messageToken,
-          messageProvider: messageProvider,
-          voipToken: voipToken.isEmpty ? null : voipToken,
-          platform: platform,
-          appVersion: '',
-          bearerToken: bearerToken,
-        ),
-      ),
+      pushBaseUris.map((pushBaseUri) async {
+        try {
+          await pushApiClient.registerDevice(
+            baseUri: pushBaseUri,
+            identity: identity,
+            userId: identity.nodeId,
+            deviceId: identity.deviceId,
+            messageToken: messageToken,
+            messageProvider: messageProvider,
+            voipToken: voipToken.isEmpty ? null : voipToken,
+            platform: platform,
+            appVersion: '',
+            bearerToken: bearerToken,
+          );
+        } catch (error, stackTrace) {
+          registrationFailures.add(
+            _PushRegistrationFailure(error: error, stackTrace: stackTrace),
+          );
+          log('push register endpoint failed server=$pushBaseUri error=$error');
+          return;
+        }
+        try {
+          await deliveryCheck.request(
+            server: pushBaseUri,
+            token: messageToken,
+            provider: messageProvider,
+            bearerToken: bearerToken,
+          );
+        } catch (error) {
+          log(
+            'push self-check request failed server=$pushBaseUri error=$error',
+          );
+        }
+      }),
     );
+    if (registrationFailures.isNotEmpty) {
+      final failure = registrationFailures.first;
+      Error.throwWithStackTrace(failure.error, failure.stackTrace);
+    }
     _lastRegisterSignature = registerSignature;
     log(
       'push register done userId=${identity.nodeId} deviceId=${identity.deviceId} '
@@ -226,4 +254,14 @@ class MeshCallPushHelper {
           ..sort();
     return '${endpoints.join(",")}|$messageToken|$voipToken|$platform';
   }
+}
+
+final class _PushRegistrationFailure {
+  const _PushRegistrationFailure({
+    required this.error,
+    required this.stackTrace,
+  });
+
+  final Object error;
+  final StackTrace stackTrace;
 }

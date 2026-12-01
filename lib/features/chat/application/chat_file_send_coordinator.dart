@@ -17,6 +17,8 @@ class ChatFileSendCoordinator {
   static const int maxFileSizeBytes = 1024 * 1024 * 1024;
 
   const ChatFileSendCoordinator({
+    this.commitBeforeEnqueue = false,
+    this.cleanupPickedMedia,
     required ChatFileTransferCoordinator fileTransferCoordinator,
     required Future<void> Function(String peerId) ensureChatLoaded,
     required Chat Function(String peerId) ensureChat,
@@ -61,6 +63,8 @@ class ChatFileSendCoordinator {
        _saveMediaBytes = saveMediaBytes,
        _ensureThumbnail = ensureThumbnail;
 
+  final bool commitBeforeEnqueue;
+  final Future<void> Function()? cleanupPickedMedia;
   final ChatFileTransferCoordinator _fileTransferCoordinator;
   final Future<void> Function(String peerId) _ensureChatLoaded;
   final Chat Function(String peerId) _ensureChat;
@@ -94,12 +98,14 @@ class ChatFileSendCoordinator {
     required String fileName,
     Uint8List? fileBytes,
     String? filePath,
+    Future<String>? preparingFilePath,
     int? fileSizeBytes,
     String? mimeType,
     Message? replyTo,
   }) async {
     final resolvedSize = fileSizeBytes ?? fileBytes?.length;
-    if ((fileBytes == null && filePath == null) || resolvedSize == null) {
+    if ((fileBytes == null && filePath == null && preparingFilePath == null) ||
+        resolvedSize == null) {
       throw ArgumentError('Either fileBytes or filePath must be provided');
     }
 
@@ -111,10 +117,6 @@ class ChatFileSendCoordinator {
     final chat = _ensureChat(peerId);
 
     final messageId = _nextLocalMessageId();
-    _logQueue(
-      'add peer=$peerId messageId=$messageId file=$fileName size=$resolvedSize path=${filePath?.isNotEmpty == true}',
-    );
-
     chat.messages.add(
       Message(
         id: messageId,
@@ -125,12 +127,13 @@ class ChatFileSendCoordinator {
         kind: MessageKind.file,
         fileName: fileName,
         mimeType: mimeType,
-        localFilePath: filePath,
+        // Transient source paths are never published or persisted as authority.
+        localFilePath: null,
         transferId: messageId,
         fileSizeBytes: resolvedSize,
         transferredBytes: 0,
         sendProgress: 0.02,
-        transferStatus: RelayTransferStatus.outgoingQueued,
+        transferStatus: RelayTransferStatus.outgoingPreparing,
         status: MessageStatus.sending,
         replyToMessageId: replyTo?.id,
         replyToSenderPeerId: replyTo?.senderPeerId ?? replyTo?.peerId,
@@ -139,10 +142,50 @@ class ChatFileSendCoordinator {
         replyToKind: _replyKind(replyTo),
       ),
     );
-
-    await _persistLoadedChat(peerId);
     _notifyMessageUpdated(peerId);
-
+    try {
+      filePath = preparingFilePath == null ? filePath : await preparingFilePath;
+      // Recording/picker leases remain held until the durable local commit.
+      if (commitBeforeEnqueue || (filePath != null && filePath.isNotEmpty)) {
+        filePath = filePath?.isNotEmpty == true
+            ? await _saveMediaFile(
+                peerId: peerId,
+                messageId: messageId,
+                fileName: fileName,
+                sourcePath: filePath!,
+              )
+            : await _saveMediaBytes(
+                peerId: peerId,
+                messageId: messageId,
+                fileName: fileName,
+                bytes: fileBytes!,
+              );
+        if (filePath.isEmpty) {
+          throw StateError('Durable local media commit failed');
+        }
+        fileBytes = null;
+      }
+      final index = chat.messages.indexWhere((item) => item.id == messageId);
+      if (index < 0) return;
+      chat.messages[index] = ChatMessageCopy.copy(
+        chat.messages[index],
+        localFilePath: filePath,
+        transferStatus: RelayTransferStatus.outgoingQueued,
+      );
+      await _persistLoadedChat(peerId);
+    } catch (_) {
+      final index = chat.messages.indexWhere((item) => item.id == messageId);
+      if (index >= 0) {
+        chat.messages[index] = ChatMessageCopy.copy(
+          chat.messages[index],
+          status: MessageStatus.failed,
+          transferStatus: RelayTransferStatus.outgoingSendFailed,
+        );
+      }
+      _notifyMessageUpdated(peerId);
+      rethrow;
+    }
+    _notifyMessageUpdated(peerId);
     _fileTransferCoordinator.enqueue(
       QueuedFileTransfer(
         peerId: peerId,
@@ -156,18 +199,32 @@ class ChatFileSendCoordinator {
       ),
     );
     _refreshQueuedFileStatuses();
-    unawaited(_drainFileQueue());
     unawaited(
-      _prepareLocalMediaAndUpdate(
-        chat: chat,
-        peerId: peerId,
-        messageId: messageId,
-        fileName: fileName,
-        fileBytes: fileBytes,
-        filePath: filePath,
-        mimeType: mimeType,
-      ),
+      _drainFileQueue()
+          .then((_) async {
+            try {
+              await cleanupPickedMedia?.call();
+            } catch (_) {
+              _logQueue('picker cleanup deferred');
+            }
+          })
+          .catchError((Object _) {
+            _logQueue('file queue drain deferred');
+          }),
     );
+    if (fileBytes != null) {
+      unawaited(
+        _prepareLocalMediaAndUpdate(
+          chat: chat,
+          peerId: peerId,
+          messageId: messageId,
+          fileName: fileName,
+          fileBytes: fileBytes,
+          filePath: filePath,
+          mimeType: mimeType,
+        ),
+      );
+    }
   }
 
   Future<void> _prepareLocalMediaAndUpdate({

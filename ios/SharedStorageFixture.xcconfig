@@ -1,0 +1,16 @@
+// Isolated synthetic foundation only. Use the dedicated Dart fixture target;
+// never build lib/main.dart with this override. Requires separately provisioned
+// Runner/NSE profiles authorizing BOTH groups. Does not contact Developer Portal.
+PEERLINK_SHARED_APP_GROUP = group.org.simplegear.peerlinkapp.shared-fixture
+PEERLINK_SHARED_KEYCHAIN_GROUP = $(AppIdentifierPrefix)org.simplegear.peerlinkapp.shared-fixture
+// Separate fixture profiles: ordinary AdHoc selectors stay unchanged.
+PEERLINK_SHARED_PROFILE_Runner = PeerLink Shared Fixture Runner AdHoc
+PEERLINK_SHARED_PROFILE_PeerLinkNotificationService = PeerLink Shared Fixture NSE AdHoc
+PROVISIONING_PROFILE_SPECIFIER = $(PEERLINK_SHARED_PROFILE_$(TARGET_NAME))
+CODE_SIGN_ENTITLEMENTS = $(PEERLINK_SHARED_FIXTURE_ENTITLEMENTS)
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) PEERLINK_SHARED_STORAGE_FOUNDATION
+PEERLINK_RELEASE_RUNTIME =
+PEERLINK_RELEASE_SHARED_CONDITION =
+PEERLINK_CATCHUP_CONDITIONS_PeerLinkNotificationService =
+NSE_PRODUCTION_CATCHUP =
+NSE_SHARED_STORAGE_FIXTURE = YES

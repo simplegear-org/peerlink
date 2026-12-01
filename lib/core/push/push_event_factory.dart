@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import '../calls/call_models.dart';
+import '../security/group_key_version_hint.dart';
 import '../runtime/account_membership_update_payload.dart';
 import 'push_api_client.dart';
 
@@ -47,6 +48,15 @@ class PushEventDraft {
 class PushEventFactory {
   const PushEventFactory();
 
+  static const Set<String> _visibleChatNotificationTypes = <String>{
+    'text',
+    'photo',
+    'video',
+    'voice',
+    'geo',
+    'file',
+  };
+
   PushEventDraft buildDirectMessage({
     required String senderUserId,
     required String directPeerId,
@@ -63,6 +73,7 @@ class PushEventFactory {
       'directPeerId': directPeerId,
       'lastSeq': messageId,
       'senderUserId': senderUserId,
+      'purpose': 'message_wakeup',
       'schemaVersion': 'push-v1.1',
     };
     if (relayPayload != null) {
@@ -89,6 +100,7 @@ class PushEventFactory {
     PushServersMetadata? servers,
     PushRelayHint? relayHint,
     String? notificationType,
+    int? keyVersion,
   }) {
     final relayPayload = _buildRelayPayload(relayHint);
     final serversPayload = _buildServersPayload(servers);
@@ -97,7 +109,10 @@ class PushEventFactory {
       'groupId': groupId,
       'lastSeq': messageId,
       'senderUserId': senderUserId,
+      'purpose': 'message_wakeup',
       'schemaVersion': 'push-v1.1',
+      if (parseGroupKeyVersionHint(keyVersion) != null)
+        'keyVersion': keyVersion,
     };
     if (relayPayload != null) {
       payload['relay'] = relayPayload;
@@ -112,6 +127,28 @@ class PushEventFactory {
     );
   }
 
+  PushEventDraft buildGroupKeyControlWake({
+    required String senderUserId,
+    required String recipient,
+    required String messageId,
+    required String groupId,
+    required int version,
+    PushServersMetadata? servers,
+    PushRelayHint? relayHint,
+  }) => buildDirectMessage(
+    senderUserId: senderUserId,
+    directPeerId: recipient,
+    messageId: messageId,
+    servers: servers,
+    relayHint: relayHint,
+    data: {
+      'purpose': 'control_wakeup',
+      'wakeUpOnly': true,
+      'groupId': groupId,
+      'keyVersion': version,
+    },
+  );
+
   PushEventDraft buildAccountMembershipUpdate({
     required String senderUserId,
     required String directPeerId,
@@ -121,6 +158,7 @@ class PushEventFactory {
     final serversPayload = _buildServersPayload(servers);
     final payload = <String, dynamic>{
       'type': 'account_membership_update',
+      'purpose': 'control_wakeup',
       'accountMembershipUpdate': update.toJson(),
     };
     if (serversPayload != null) {
@@ -148,6 +186,7 @@ class PushEventFactory {
     final priorityServersPayload = _buildServersPayload(priorityServers);
     final payload = <String, dynamic>{
       'type': 'call_invite',
+      'purpose': 'call',
       'callerUserId': callerUserId,
       'calleeUserId': calleeUserId,
       'callId': callId,
@@ -178,12 +217,12 @@ class PushEventFactory {
     required String callId,
     String? groupId,
     bool standard = true,
-    bool voip = true,
   }) {
     return PushEventDraft(
       recipientUserIds: <String>[calleeUserId],
       payload: <String, dynamic>{
-        'type': 'call_invite',
+        'type': 'call_end',
+        'purpose': 'call',
         'callerUserId': callerUserId,
         'calleeUserId': calleeUserId,
         'callId': callId,
@@ -191,13 +230,13 @@ class PushEventFactory {
         'callAction': 'end',
         if (groupId?.trim().isNotEmpty ?? false) 'groupId': groupId!.trim(),
       },
-      delivery: PushDeliveryOptions(standard: standard, voip: voip),
+      delivery: PushDeliveryOptions(standard: standard),
     );
   }
 
   Map<String, dynamic>? _buildMessageNotification(String? type) {
     final normalized = (type ?? '').trim().toLowerCase();
-    if (normalized.isEmpty) {
+    if (!_visibleChatNotificationTypes.contains(normalized)) {
       return null;
     }
     return <String, dynamic>{

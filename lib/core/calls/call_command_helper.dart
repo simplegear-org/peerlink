@@ -7,6 +7,7 @@
 import 'dart:async';
 
 import 'call_epoch_timer.dart';
+import 'call_invite_freshness_policy.dart';
 import 'call_models.dart';
 
 typedef CallCommandSignalSender =
@@ -70,6 +71,14 @@ class CallCommandHelper {
       return;
     }
 
+    final ringingTimeLeft = const CallInviteFreshnessPolicy(
+      maxAge: CallInviteFreshnessPolicy.ringingWindow,
+    ).remaining(resolvedCallId);
+    if (ringingTimeLeft == Duration.zero) {
+      await endAndReset('Без ответа');
+      return;
+    }
+
     emit(
       CallState(
         phase: CallPhase.outgoingRinging,
@@ -83,7 +92,7 @@ class CallCommandHelper {
 
     setOutgoingTimeout(
       CallEpochTimer.arm(
-        duration: const Duration(seconds: 30),
+        duration: ringingTimeLeft,
         expectedEpoch: getCurrentEpoch(),
         getCurrentEpoch: getCurrentEpoch,
         onCurrent: () => endAndReset('Без ответа'),

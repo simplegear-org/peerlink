@@ -117,12 +117,14 @@ class SettingsLanguageSection extends StatelessWidget {
 
 class SettingsPrivacySection extends StatelessWidget {
   final SettingsController controller;
+  final Future<void> Function(bool value)? onSetNotificationTextPreview;
   final Future<void> Function(bool value) onSetAllowMessagesOnlyFromContacts;
   final Future<void> Function() onOpenBlockedUsers;
 
   const SettingsPrivacySection({
     super.key,
     required this.controller,
+    this.onSetNotificationTextPreview,
     required this.onSetAllowMessagesOnlyFromContacts,
     required this.onOpenBlockedUsers,
   });
@@ -136,6 +138,12 @@ class SettingsPrivacySection extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(strings.privacySafety, style: theme.textTheme.titleLarge),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: controller.notificationTextPreviewEnabled,
+            title: Text(strings.notificationTextPreview),
+            onChanged: onSetNotificationTextPreview,
+          ),
           const SizedBox(height: 4),
           Text(
             strings.privacySafetyDescription,
